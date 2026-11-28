@@ -208,6 +208,16 @@ up). Every change of membership is a new roster. Phones never accept an older on
   or when the phone was away for longer than the proof was kept.
 - An owner taking a server off their phone signs a closed record for each channel they
   own, for the same reason a member signs leaves.
+- **A check that fails costs only what it is about.** If a channel's record or roster
+  fails (not signed by the owner, or older than one the phone has seen), the phone
+  leaves that channel as it last verified it, goes on using it so, notes why for the
+  person holding it, and looks again at each collection. Its other channels are brought
+  up to date and its queue is collected as usual. If one member's messaging keys fail
+  (not the keys the phone first saw for that member, or not signed by that member's
+  device), that is about that member alone: the phone starts a new sending ratchet,
+  hands it to everyone else, sends that member nothing, and cannot open what they send,
+  until the keys check out again or the owner removes them. Any member can publish keys
+  of their own that fail, so it must cost nobody but them.
 
 ## 6. Message encryption
 

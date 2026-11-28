@@ -160,8 +160,8 @@ fun Heading(text: String) {
 }
 
 @Composable
-fun Note(text: String, modifier: Modifier = Modifier) {
-    Text(text, modifier.padding(vertical = 6.dp), fontSize = 13.sp, lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+fun Note(text: String, modifier: Modifier = Modifier, color: androidx.compose.ui.graphics.Color? = null) {
+    Text(text, modifier.padding(vertical = 6.dp), fontSize = 13.sp, lineHeight = 19.sp, color = color ?: MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 /** One row of a settings-style list: a title, an optional line under it, and something at the end. */

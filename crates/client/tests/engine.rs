@@ -1054,3 +1054,125 @@ fn a_waiting_message_can_be_taken_back_and_what_follows_it_still_goes() {
     assert_eq!(Person::texts(&ben.sync()), ["Anna: this one"]);
     assert!(!anna.account.cancel(&waiting[2]), "the server has it: too late to take back");
 }
+
+#[test]
+fn a_member_who_changes_their_keys_costs_nobody_but_themselves() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let mut mallory = Person::invited_by(&mut anna);
+    let mut cara = Person::invited_by(&mut anna);
+    let family = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben"), (&mut mallory, "Mallory")]);
+    let other = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben")]);
+    let mallory_id = mallory.account.device().to_owned();
+    assert_eq!(anna.send(&family, "hello all"), Ok(true));
+    assert_eq!(Person::texts(&ben.sync()), ["Anna: hello all"]);
+    assert_eq!(Person::texts(&mallory.sync()), ["Anna: hello all"]);
+
+    // Mallory publishes different messaging keys, signed by her own device as the
+    // server requires. Any member can: this is what the server would then be holding.
+    let swapped = mallory.keys.seal(&deaddrop_crypto::Messenger::new(&mallory_id).keys(0));
+    server.tamper(format!(
+        "UPDATE messaging_keys SET record = '{}', signature = '{}' WHERE device = '{mallory_id}'",
+        swapped.record, swapped.signature
+    ));
+
+    // Nobody is stopped from collecting, in that channel or any other.
+    assert_eq!(ben.send(&other, "elsewhere"), Ok(true));
+    assert_eq!(ben.send(&family, "in here"), Ok(true));
+    assert_eq!(Person::texts(&anna.sync()), ["Ben: elsewhere", "Ben: in here"]);
+
+    // It is about Mallory alone, and it is said to be: the channel itself checks out.
+    for person in [&mut anna, &mut ben] {
+        person.sync();
+        let held = person.account.channel(&family).unwrap();
+        assert_eq!((&held.distrusted, &held.trouble), (&vec![mallory_id.clone()], &None));
+        assert!(person.account.channel(&other).unwrap().distrusted.is_empty());
+    }
+
+    // What Ben sent before his phone had seen her new keys, she can still read.
+    assert_eq!(Person::texts(&mallory.sync()), ["Ben: in here"]);
+
+    // What is sent from now on, she is not given the keys to. The member list has not
+    // changed, so it is being distrusted that shuts her out: Ben reads it, and she,
+    // who had the keys to everything before, does not.
+    assert_eq!(anna.send(&family, "without Mallory"), Ok(true));
+    assert_eq!(Person::texts(&ben.sync()), ["Anna: without Mallory"]);
+    assert!(Person::texts(&mallory.sync()).is_empty());
+
+    // The channel goes on being brought up to date: Cara is let in, and Ben sees her.
+    admit(&mut anna, &family, &mut cara, "Cara");
+    cara.sync();
+    ben.sync();
+    assert_eq!(ben.account.channel(&family).unwrap().members.len(), 4);
+    assert_eq!(ben.send(&family, "welcome Cara"), Ok(true));
+    assert_eq!(Person::texts(&cara.sync()), ["Ben: welcome Cara"]);
+    assert!(Person::texts(&mallory.sync()).is_empty());
+
+    // Anna takes her out, and nothing is left to say about her.
+    anna.account.remove(&anna.keys, &family, &mallory_id).unwrap();
+    ben.sync();
+    assert!(ben.account.channel(&family).unwrap().distrusted.is_empty());
+}
+
+#[test]
+fn a_channel_that_does_not_check_out_is_left_as_it_was_and_the_rest_carry_on() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let family = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben")]);
+    let other = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben")]);
+    assert_eq!(anna.send(&family, "one"), Ok(true));
+    assert_eq!(Person::texts(&ben.sync()), ["Anna: one"]);
+
+    // The server gives a member list for one channel that its owner did not sign.
+    server.tamper("CREATE TABLE kept AS SELECT id, roster_sig FROM channels".into());
+    server.tamper(format!("UPDATE channels SET roster_sig = 'bm90IGEgc2lnbmF0dXJl' WHERE id = '{family}'"));
+    assert_eq!(anna.send(&other, "elsewhere"), Ok(true));
+    assert_eq!(anna.send(&family, "two"), Ok(true));
+
+    // Ben still collects everything, and can still read what is sent to that channel:
+    // he has the keys for it already. He is told the channel did not check out, once.
+    let events = ben.sync();
+    assert_eq!(Person::texts(&events), ["Anna: elsewhere", "Anna: two"]);
+    assert!(events.contains(&Event::ChannelsChanged));
+    let trouble = ben.account.channel(&family).unwrap().trouble.clone();
+    assert_eq!(trouble.as_deref(), Some("the member list is not signed by the channel's owner"));
+    assert_eq!(ben.account.channel(&other).unwrap().trouble, None);
+    assert_eq!(ben.account.channel(&family).unwrap().members.len(), 2, "as it was last verified");
+    assert!(!ben.sync().contains(&Event::ChannelsChanged), "the same trouble is not news twice");
+    assert_eq!(ben.send(&family, "still here"), Ok(true));
+    assert_eq!(Person::texts(&anna.sync()), ["Ben: still here"]);
+
+    // The server gives the real one again, and the note goes.
+    server.tamper("UPDATE channels SET roster_sig = (SELECT roster_sig FROM kept WHERE kept.id = channels.id)".into());
+    assert!(ben.sync().contains(&Event::ChannelsChanged));
+    assert_eq!(ben.account.channel(&family).unwrap().trouble, None);
+}
+
+#[test]
+fn a_channel_that_does_not_check_out_on_being_let_in_is_not_taken_up() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let other = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben")]);
+    let family = anna.account.create_channel(&anna.keys, "Family", "Anna", 3600).unwrap();
+    let link = anna.account.invite_to_channel(&anna.keys, &family, 1, 3600).unwrap();
+    ben.account.ask_to_join(&ben.keys, &link, "Ben").unwrap();
+    anna.account.admit(&anna.keys, &family, ben.account.device()).unwrap();
+
+    // The server shows Ben a member list with him in it that Anna did not sign.
+    server.tamper("CREATE TABLE kept AS SELECT id, roster_sig FROM channels".into());
+    server.tamper(format!("UPDATE channels SET roster_sig = 'bm90IGEgc2lnbmF0dXJl' WHERE id = '{family}'"));
+    assert_eq!(anna.send(&other, "elsewhere"), Ok(true));
+    assert_eq!(Person::texts(&ben.sync()), ["Anna: elsewhere"], "his other channel carries on");
+    assert!(ben.account.channel(&family).is_none());
+    assert_eq!(ben.account.asked().collect::<Vec<_>>(), [family.as_str()], "still waiting to be taken up");
+    assert_eq!(ben.account.asked_trouble(&family), Some("the member list is not signed by the channel's owner"));
+
+    // Once it shows the real one, he is in.
+    server.tamper("UPDATE channels SET roster_sig = (SELECT roster_sig FROM kept WHERE kept.id = channels.id)".into());
+    ben.sync();
+    assert!(ben.account.channel(&family).is_some());
+    assert_eq!(ben.account.asked().count(), 0);
+}

@@ -186,6 +186,10 @@ fn status(account: &Account) {
             println!("  The server no longer shows this device the channel, with nothing from its owner to say why.");
             println!("  Its keys are kept. `leave` takes it off this device.");
         }
+        if let Some(trouble) = &channel.trouble {
+            println!("  What the server last showed of this channel did not check out: {trouble}.");
+            println!("  It is shown, and used, as it was last verified.");
+        }
         println!("  maximum message age: {} seconds", channel.max_age);
         for member in &channel.members {
             let gone = if channel.confirmed.contains(&member.device) {
@@ -194,6 +198,8 @@ fn status(account: &Account) {
                 " (no longer on this server; `remove` takes them off the list)"
             } else if channel.left.contains(&member.device) {
                 " (the server says they have left; `remove` takes them off the list)"
+            } else if channel.distrusted.contains(&member.device) {
+                " (their keys do not check out: nothing is sent to them)"
             } else {
                 ""
             };
@@ -201,7 +207,14 @@ fn status(account: &Account) {
         }
     }
     for channel in account.asked() {
-        println!("\nAsked to join {channel}; waiting for its owner.");
+        match account.asked_trouble(channel) {
+            Some(trouble) => {
+                println!(
+                    "\nAsked to join {channel}. Its owner let this device in, but it did not check out: {trouble}."
+                )
+            }
+            None => println!("\nAsked to join {channel}; waiting for its owner."),
+        }
     }
     if account.unsent() > 0 {
         println!("\n{} message(s) or key hand-over(s) waiting for the server to take them.", account.unsent());

@@ -35,6 +35,12 @@ data class MemberUi(
     val isMe: Boolean,
     /** The person holding this phone has compared safety numbers with this member. */
     val verified: Boolean,
+    /**
+     * Their keys, as the server gives them, do not check out: they are not the ones this
+     * phone first saw for them, or are not signed by their phone. Nothing is sent to
+     * them, and nothing they send can be opened.
+     */
+    val distrusted: Boolean,
 )
 
 data class ChannelUi(
@@ -62,9 +68,21 @@ data class ChannelUi(
      * holding it removes it. Nothing can be sent or received.
      */
     val unlisted: Boolean,
+    /**
+     * Why what the server last showed of this channel was not believed, if it was not.
+     * The channel is then shown, and used, as it was last verified.
+     */
+    val trouble: String?,
 ) {
     val key: String get() = "$slot/$id"
 }
+
+/** A channel this phone has asked to join and has not yet taken up. */
+data class AskedUi(
+    val channel: String,
+    /** Null while the owner has not answered. Otherwise the owner has let this phone in, but the channel failed a check: this says why. */
+    val trouble: String?,
+)
 
 enum class Connection { Connected, Reconnecting, AwaitingApproval }
 
@@ -78,8 +96,8 @@ data class ServerUi(
     val operator: Boolean,
     val connection: Connection,
     val channels: List<ChannelUi>,
-    /** Channels asked to join, waiting for their owners. */
-    val asked: List<String>,
+    /** Channels asked to join and not yet taken up. */
+    val asked: List<AskedUi>,
     /** For the person who runs the server: devices waiting to be approved. */
     val waiting: List<String>,
 )
@@ -240,7 +258,10 @@ object Servers {
                         ownedByMe = channel.ownedByMe,
                         maxAge = channel.maxAge.toLong(),
                         members = channel.members.map {
-                            MemberUi(it.device, it.name, it.hasLeft, it.leftConfirmed, it.missing, isMe = it.device == me, verified = it.device in entry.verified)
+                            MemberUi(
+                                it.device, it.name, it.hasLeft, it.leftConfirmed, it.missing,
+                                isMe = it.device == me, verified = it.device in entry.verified, distrusted = it.distrusted,
+                            )
                         },
                         myName = channel.members.firstOrNull { it.device == me }?.name.orEmpty(),
                         lastLine = when {
@@ -255,9 +276,10 @@ object Servers {
                         unread = history?.unread ?: 0,
                         asking = if (channel.ownedByMe && !channel.unlisted) entry.asking[channel.id] ?: 0 else 0,
                         unlisted = channel.unlisted,
+                        trouble = channel.trouble,
                     )
                 },
-                asked = session.asked(),
+                asked = session.asked().map { AskedUi(it.channel, it.trouble) },
                 waiting = entry.waiting,
             )
         }

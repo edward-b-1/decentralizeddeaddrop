@@ -94,7 +94,7 @@ fun ConversationScreen(channel: ChannelUi, server: ServerUi?, back: () -> Unit, 
     }
     // Follows the newest message. Bringing in earlier ones leaves the view where it was.
     // Also when the foot of the screen changes height, which would otherwise cover it.
-    LaunchedEffect(messages.lastOrNull()?.id, channel.unlisted) {
+    LaunchedEffect(messages.lastOrNull()?.id, channel.unlisted, channel.trouble, channel.members.count { it.distrusted }) {
         Servers.markRead(channel.key)
         if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex + if (hasEarlier) 2 else 1)
     }
@@ -116,7 +116,20 @@ fun ConversationScreen(channel: ChannelUi, server: ServerUi?, back: () -> Unit, 
                         "The server no longer shows this channel to this phone, so nothing can be sent or received here. What you already have is kept. Channel details says more.",
                         Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                     )
-                } else Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                } else {
+                    val distrusted = channel.members.filter { it.distrusted }.map { it.name }
+                    if (channel.trouble != null) {
+                        Note(
+                            "This channel could not be checked when this phone last collected. It is as it was when last checked. Channel details says more.",
+                            Modifier.padding(horizontal = 16.dp),
+                        )
+                    } else if (distrusted.isNotEmpty()) {
+                        Note(
+                            "The keys the server gives for ${distrusted.joinToString(" and ")} do not check out. Nothing you send goes to them. Members says more.",
+                            Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = draft,
                         onValueChange = { draft = it },
@@ -135,6 +148,7 @@ fun ConversationScreen(channel: ChannelUi, server: ServerUi?, back: () -> Unit, 
                         modifier = Modifier.padding(start = 6.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary),
                     ) {
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = MaterialTheme.colorScheme.onPrimary)
+                    }
                     }
                 }
             }
@@ -412,6 +426,14 @@ fun ChannelDetailsScreen(channel: ChannelUi, server: ServerUi?, back: () -> Unit
     }
 
     Page(title = channel.name, subtitle = server?.label, onBack = back) {
+        channel.trouble?.let { trouble ->
+            Note(
+                "What the server last showed of this channel did not pass this phone's checks: $trouble.",
+                Modifier.padding(top = 8.dp),
+                color = MaterialTheme.colorScheme.error,
+            )
+            Note("The channel is shown here, and used, as it was when it last passed. Messages still come and go, and your other channels are not affected. If this does not clear, tell the channel's owner and the person who runs the server.")
+        }
         if (requests > 0) {
             Item(
                 "Join requests",
@@ -433,7 +455,10 @@ fun ChannelDetailsScreen(channel: ChannelUi, server: ServerUi?, back: () -> Unit
         Heading("People")
         Item(
             "Members",
-            detail = if (channel.ownedByMe) "You own this channel" else null,
+            detail = listOfNotNull(
+                "You own this channel".takeIf { channel.ownedByMe },
+                channel.members.count { it.distrusted }.takeIf { it > 0 }?.let { if (it == 1) "One member's keys do not check out" else "$it members' keys do not check out" },
+            ).joinToString(" · ").ifEmpty { null },
             value = channel.members.count { !it.hasLeft }.toString(),
             onClick = { go(Screen.Members(channel.key)) },
         )
@@ -462,6 +487,7 @@ fun MembersScreen(channel: ChannelUi, back: () -> Unit, go: (Screen) -> Unit) {
         val effect = when {
             member?.missing == true -> "The server no longer has their phone. This takes them off the member list. To come back they would need a new invite."
             member?.hasLeft == true -> "The server says they have left, but their phone did not confirm it. This takes them off the member list. To come back they would need a new invite."
+            member?.distrusted == true -> "Their keys do not check out, so nothing is being sent to them already. This takes them off the member list."
             else -> "They stop receiving messages at once, and cannot read anything sent from now on."
         }
         Confirm("Remove $name?", effect, "Remove", onNo = { removing = null }, onYes = {
@@ -471,6 +497,14 @@ fun MembersScreen(channel: ChannelUi, back: () -> Unit, go: (Screen) -> Unit) {
     }
     Page(title = "Members", subtitle = channel.name, onBack = back) {
         Note("Tap someone to see the safety number you share with them.")
+        if (channel.members.any { it.distrusted }) {
+            Note(
+                "\"Keys do not check out\" means the keys the server gives for that member are not the ones this phone first saw for them, or are not signed by their phone. " +
+                    "Nothing you send goes to them, and what they send cannot be opened here. The rest of the channel is not affected. " +
+                    if (channel.ownedByMe) "You can remove them." else "The channel's owner can remove them.",
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         channel.members.forEach { member ->
             Item(
                 member.name,
@@ -481,6 +515,7 @@ fun MembersScreen(channel: ChannelUi, back: () -> Unit, go: (Screen) -> Unit) {
                         member.leftConfirmed -> "Has left"
                         member.missing -> "No longer on this server"
                         member.hasLeft -> "Left, not confirmed"
+                        member.distrusted -> "Keys do not check out"
                         else -> null
                     },
                     "Safety number checked".takeIf { member.verified },

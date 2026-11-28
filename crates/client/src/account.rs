@@ -49,7 +49,8 @@ pub struct WaysIn {
 }
 
 /// A channel as this device knows it. Everything here has been checked against the
-/// owner's signature.
+/// owner's signature. If the server's latest account of the channel failed a check
+/// (`trouble`), this is the channel as it stood when it last passed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: String,
@@ -82,6 +83,18 @@ pub struct Channel {
     /// sent or received meanwhile. If the server shows the channel again, it carries on.
     #[serde(default)]
     pub unlisted: bool,
+    /// Members whose messaging keys, as the server gives them, do not check out: they
+    /// are not the keys this device first saw for that member, or are not signed by
+    /// that member's device, or cannot be read. Nothing is sent to them, and nothing
+    /// they send can be opened. The rest of the channel carries on.
+    #[serde(default)]
+    pub distrusted: Vec<String>,
+    /// Why the server's latest account of this channel was not believed, the last time
+    /// this device looked: a member list not signed by the owner, say, or an older one
+    /// than it has seen. Everything else here is then what was last verified, and is
+    /// what goes on being used. `None` once the channel passes its checks again.
+    #[serde(default)]
+    pub trouble: Option<String>,
 }
 
 impl Channel {
@@ -159,6 +172,10 @@ struct Invite {
 struct Asked {
     channel: String,
     owner: String,
+    /// Why the channel was not believed when the owner let this device in, if it was
+    /// not. It is then not taken up, and is looked at again with each sync.
+    #[serde(default)]
+    trouble: Option<String>,
 }
 
 /// Why a message did not go, and never will.
@@ -206,9 +223,14 @@ struct Outgoing {
     id: Option<String>,
 }
 
-/// Whether an attempt to send that failed can never succeed, and if so why. `None`
-/// means it may yet go: the server could not be reached, or is in trouble, or has for
-/// the moment stopped taking this device's requests.
+/// Whether something that failed can never succeed if it is simply tried again, and if
+/// so why. `None` means it may yet: the server could not be reached, or is in trouble,
+/// or has for the moment stopped taking this device's requests.
+///
+/// Sending goes by this to tell a message that must wait from one that will never go.
+/// So does bringing channels up to date, to tell a server that is out of reach (stop,
+/// and try it all again later) from one channel that does not check out (leave that
+/// channel as it was, and go on to the rest).
 fn never(error: &ClientError) -> Option<Why> {
     match error {
         ClientError::Unreachable | ClientError::AwaitingApproval => None,
@@ -399,6 +421,13 @@ impl Account {
     /// Channels this device has asked to join and not yet been let into.
     pub fn asked(&self) -> impl Iterator<Item = &str> {
         self.asked.iter().map(|asked| asked.channel.as_str())
+    }
+
+    /// Why a channel this device asked to join has not been taken up although its owner
+    /// let the device in: what the server showed of it failed a check. `None` if the
+    /// owner simply has not answered yet.
+    pub fn asked_trouble(&self, channel: &str) -> Option<&str> {
+        self.asked.iter().find(|asked| asked.channel == channel).and_then(|asked| asked.trouble.as_deref())
     }
 
     /// How many things are waiting for the server to take them: messages, and the key
@@ -620,6 +649,8 @@ impl Account {
                 confirmed: Vec::new(),
                 missing: Vec::new(),
                 unlisted: false,
+                distrusted: Vec::new(),
+                trouble: None,
             },
         );
         Ok(id)
@@ -693,7 +724,7 @@ impl Account {
         let body = json!({ "token": invite.token, "name": my_name, "stamp": stamp });
         self.request(keys, Method::POST, &format!("/v1/channels/{}/join-requests", invite.channel), Some(body))?;
         self.asked.retain(|asked| asked.channel != invite.channel);
-        self.asked.push(Asked { channel: invite.channel.clone(), owner: invite.owner.clone() });
+        self.asked.push(Asked { channel: invite.channel.clone(), owner: invite.owner.clone(), trouble: None });
         Ok(())
     }
 
@@ -987,15 +1018,16 @@ impl Account {
         owner: &str,
     ) -> Result<(ChannelRecord, Vec<u8>), ClientError> {
         let shown = self.request(keys, Method::GET, &format!("/v1/channels/{channel}"), None)?;
-        let owner_key = shown["owner_key"].as_str().and_then(unb64).ok_or(ClientError::Untrusted("owner's key"))?;
+        let owner_key =
+            shown["owner_key"].as_str().and_then(unb64).ok_or(ClientError::Untrusted("the owner's key is missing"))?;
         if keys::device_id(&owner_key) != owner {
             return Err(ClientError::Untrusted("the channel is not owned by who the invite says"));
         }
         let record: ChannelRecord = signed(&shown["channel"], "channel record")?
             .open(&owner_key)
-            .map_err(|_| ClientError::Untrusted("channel record is not signed by its owner"))?;
+            .map_err(|_| ClientError::Untrusted("the channel's details are not signed by its owner"))?;
         if record.id != channel || record.owner != owner {
-            return Err(ClientError::Untrusted("channel record is for something else"));
+            return Err(ClientError::Untrusted("the channel's details are for another channel"));
         }
         Ok((record, owner_key))
     }
@@ -1006,6 +1038,12 @@ impl Account {
     /// and never older than what is already held, and each member's messaging keys must
     /// be signed by the key their device ID in the roster is the hash of.
     ///
+    /// If the record or the roster fails, the channel is not touched and the error says
+    /// why. If one member's keys fail, that is about that member alone: they are listed
+    /// as `distrusted`, nothing is sent to them, and the channel is otherwise brought up
+    /// to date. Any member can publish keys of their own that fail, so it must cost
+    /// nobody but them.
+    ///
     /// Who has left is the one thing here the server says unsigned. It is believed far
     /// enough to stop sending to them (a server that lies about it gains nothing: it
     /// could simply not deliver), and no further. Only a member's own signed leave,
@@ -1014,11 +1052,11 @@ impl Account {
         let before = self.channels.get(channel).cloned();
         let (record, owner_key) = self.verified_record(keys, channel, owner)?;
         let view = self.request(keys, Method::GET, &format!("/v1/channels/{channel}/members"), None)?;
-        let roster: Roster = signed(&view["roster"], "roster")?
+        let roster: Roster = signed(&view["roster"], "the member list is missing")?
             .open(&owner_key)
-            .map_err(|_| ClientError::Untrusted("roster is not signed by the channel's owner"))?;
+            .map_err(|_| ClientError::Untrusted("the member list is not signed by the channel's owner"))?;
         if roster.channel != channel || !roster.members.iter().any(|member| member.device == self.device) {
-            return Err(ClientError::Untrusted("roster is for something else"));
+            return Err(ClientError::Untrusted("the member list is for another channel, or leaves this device out"));
         }
         if let Some(held) = &before
             && (record.version < held.record_version || roster.version < held.roster_version)
@@ -1032,7 +1070,7 @@ impl Account {
             .iter()
             .filter_map(|id| id.as_str().map(str::to_owned))
             .collect();
-        let (mut confirmed, mut missing) = (Vec::new(), Vec::new());
+        let (mut confirmed, mut missing, mut distrusted) = (Vec::new(), Vec::new(), Vec::new());
         let leaves = view["leaves"].as_array().map(Vec::as_slice).unwrap_or_default();
         let entries = view["keys"].as_array().map(Vec::as_slice).unwrap_or_default();
 
@@ -1071,15 +1109,26 @@ impl Account {
                 // Registered but not finished setting up: nothing can be sent to them yet.
                 continue;
             }
-            let signing_key =
-                entry["signing_key"].as_str().and_then(unb64).ok_or(ClientError::Untrusted("a member's key"))?;
-            let messaging =
-                open_messaging_keys(&member.device, &signing_key, &signed(&entry["messaging_keys"], "keys")?)
-                    .map_err(|_| ClientError::Untrusted("a member's keys are not signed by that member"))?;
-            self.messenger.add_peer(&messaging).map_err(|_| ClientError::Untrusted("a member's keys have changed"))?;
-            active.push(member.device.clone());
+            // Their keys must be signed by their own device, and be the ones this
+            // device first saw for them.
+            let signing_key = entry["signing_key"].as_str().and_then(unb64);
+            let record = serde_json::from_value::<Signed>(entry["messaging_keys"].clone()).ok();
+            let messaging = signing_key
+                .zip(record)
+                .and_then(|(key, record)| open_messaging_keys(&member.device, &key, &record).ok());
+            if messaging.is_some_and(|messaging| self.messenger.add_peer(&messaging).is_ok()) {
+                active.push(member.device.clone());
+            } else {
+                distrusted.push(member.device.clone());
+            }
         }
         self.messenger.set_roster(channel, roster.version, &active);
+        // Someone newly distrusted holds this device's sending ratchet, and the server
+        // still delivers to them. A new one, which they are not given, shuts them out.
+        let held = before.as_ref().map(|held| held.distrusted.as_slice()).unwrap_or_default();
+        if distrusted.iter().any(|device| !held.contains(device)) {
+            self.messenger.restart_sending(channel);
+        }
 
         let after = Channel {
             id: channel.to_owned(),
@@ -1093,6 +1142,8 @@ impl Account {
             confirmed,
             missing,
             unlisted: false,
+            distrusted,
+            trouble: None,
         };
         let changed = before.as_ref() != Some(&after);
         self.channels.insert(channel.to_owned(), after);
@@ -1100,7 +1151,40 @@ impl Account {
         Ok(changed)
     }
 
+    /// Brings one channel up to date and, on its owner's phone, signs a member list
+    /// without anyone who has left by their own signed word. A member the server only
+    /// says has left, or whose device it no longer shows, stays in the list until the
+    /// owner removes them: what the server says is never what gets someone signed out.
+    fn refresh_one(&mut self, keys: &dyn DeviceKeys, channel: &str, owner: &str) -> Result<bool, ClientError> {
+        let changed = self.refresh_channel(keys, channel, owner)?;
+        let held = self.channels.get(channel).filter(|held| held.owner == self.device && !held.confirmed.is_empty());
+        let Some(members) = held.map(|held| held.members.clone()) else { return Ok(changed) };
+        self.publish_roster(keys, channel, members)?;
+        Ok(true)
+    }
+
+    /// Notes why a channel was not believed. A channel already held stays as it was
+    /// last verified. One this device was waiting to be let into is not taken up.
+    /// Returns whether that is news.
+    fn troubled(&mut self, channel: &str, error: &ClientError) -> bool {
+        let why = match error {
+            ClientError::Untrusted(what) => (*what).to_owned(),
+            other => other.to_string(),
+        };
+        let held = self.channels.get_mut(channel).map(|held| &mut held.trouble);
+        let asked = self.asked.iter_mut().find(|asked| asked.channel == channel).map(|asked| &mut asked.trouble);
+        let Some(trouble) = held.or(asked) else { return false };
+        let news = trouble.as_deref() != Some(why.as_str());
+        *trouble = Some(why);
+        news
+    }
+
     /// Brings every channel up to date. Returns whether anything changed.
+    ///
+    /// A channel that does not check out is left as it was, with a note of why
+    /// ([`Channel::trouble`]), and the rest are still brought up to date: one channel
+    /// must not be able to stop the others, or stop the queue being collected. Only a
+    /// server that cannot be reached, or is itself in trouble, ends it early.
     fn refresh(&mut self, keys: &dyn DeviceKeys) -> Result<bool, ClientError> {
         let list = self.request(keys, Method::GET, "/v1/channels", None)?;
         let ids = |field: &str| -> Vec<String> {
@@ -1116,16 +1200,10 @@ impl Account {
             let owner = owner.or_else(|| self.asked.iter().find(|a| a.channel == *channel).map(|a| a.owner.clone()));
             // A channel nobody invited this device to cannot be checked, so it is ignored.
             let Some(owner) = owner else { continue };
-            changed |= self.refresh_channel(keys, channel, &owner)?;
-            // The owner's phone then signs a member list without anyone who has left
-            // by their own signed word. A member the server only says has left, or
-            // whose device it no longer shows, stays in the list until the owner
-            // removes them: what the server says is never what gets someone signed out.
-            let held =
-                self.channels.get(channel).filter(|held| held.owner == self.device && !held.confirmed.is_empty());
-            if let Some(members) = held.map(|held| held.members.clone()) {
-                self.publish_roster(keys, channel, members)?;
-                changed = true;
+            match self.refresh_one(keys, channel, &owner) {
+                Ok(moved) => changed |= moved,
+                Err(error) if never(&error).is_none() => return Err(error),
+                Err(error) => changed |= self.troubled(channel, &error),
             }
         }
         // Channels held here that the server no longer shows this device. Its saying so
@@ -1149,11 +1227,18 @@ impl Account {
         // kept by the server no longer. One that failed its check is left where it is.
         for proof in &proofs {
             if let Some(id) = proof["id"].as_str().filter(|id| !self.channels.contains_key(*id)) {
-                self.request(keys, Method::DELETE, &format!("/v1/channels/{id}/removal"), None)?;
+                // A refusal is not worth stopping for: the server lets the proof go in time.
+                match self.request(keys, Method::DELETE, &format!("/v1/channels/{id}/removal"), None) {
+                    Err(error) if never(&error).is_none() => return Err(error),
+                    _ => {}
+                }
             }
         }
+        // A channel the owner has let this device into is no longer in `still_asking`.
+        // If it did not check out it is not among the channels held either, and is kept
+        // here, with the reason, to be looked at again next time.
         let asking_before = self.asked.len();
-        self.asked.retain(|asked| still_asking.contains(&asked.channel));
+        self.asked.retain(|asked| still_asking.contains(&asked.channel) || mine.contains(&asked.channel));
         Ok(changed || self.asked.len() != asking_before)
     }
 

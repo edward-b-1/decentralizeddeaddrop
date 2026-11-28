@@ -159,6 +159,10 @@ pub struct Member {
     pub left_confirmed: bool,
     /// The server no longer has their device. For the owner to remove, or not.
     pub missing: bool,
+    /// Their messaging keys, as the server gives them, do not check out: they are not
+    /// the ones this device first saw for them, or are not signed by their device.
+    /// Nothing is sent to them, and nothing they send can be opened.
+    pub distrusted: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -174,6 +178,19 @@ pub struct ChannelInfo {
     /// by its owner to say why. It is kept, with its keys, until the person holding the
     /// phone removes it ([`Session::leave`]); nothing can be sent or received.
     pub unlisted: bool,
+    /// Why the server's latest account of this channel was not believed, if it was
+    /// not. Everything else here is then the channel as it was last verified, which
+    /// goes on being used. Other channels are not affected.
+    pub trouble: Option<String>,
+}
+
+/// A channel this device has asked to join and has not yet taken up.
+#[derive(uniffi::Record)]
+pub struct AskedInfo {
+    pub channel: String,
+    /// Null while the owner has not answered. Otherwise the owner has let this device
+    /// in, but what the server showed of the channel failed a check, and this says why.
+    pub trouble: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -344,6 +361,7 @@ impl Session {
                 owned_by_me: channel.owner == account.device(),
                 max_age: channel.max_age,
                 unlisted: channel.unlisted,
+                trouble: channel.trouble.clone(),
                 members: channel
                     .members
                     .iter()
@@ -353,6 +371,7 @@ impl Session {
                         has_left: channel.left.contains(&member.device),
                         left_confirmed: channel.confirmed.contains(&member.device),
                         missing: channel.missing.contains(&member.device),
+                        distrusted: channel.distrusted.contains(&member.device),
                     })
                     .collect(),
             })
@@ -371,9 +390,14 @@ impl Session {
         self.account().safety_number(&device)
     }
 
-    /// Channels this device has asked to join and is waiting to be let into.
-    pub fn asked(&self) -> Vec<String> {
-        self.account().asked().map(str::to_owned).collect()
+    /// Channels this device has asked to join and has not yet taken up.
+    pub fn asked(&self) -> Vec<AskedInfo> {
+        let account = self.account();
+        let asked = account.asked().map(|channel| AskedInfo {
+            channel: channel.to_owned(),
+            trouble: account.asked_trouble(channel).map(str::to_owned),
+        });
+        asked.collect()
     }
 
     /// Which of the messages [`Session::send`] took are still waiting for the server

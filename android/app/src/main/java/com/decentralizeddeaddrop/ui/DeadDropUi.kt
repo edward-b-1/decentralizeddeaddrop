@@ -242,6 +242,10 @@ private fun ChannelsTab(servers: List<ServerUi>, go: (Screen) -> Unit) {
                             )
                             if (channel.unlisted) {
                                 Text("No longer on the server", fontSize = 13.sp, fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.error)
+                            } else if (channel.trouble != null) {
+                                Text("Could not be checked", fontSize = 13.sp, fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.error)
+                            } else if (channel.members.any { it.distrusted }) {
+                                Text("A member's keys do not check out", fontSize = 13.sp, fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.error)
                             }
                             if (channel.asking > 0) {
                                 Text(
@@ -258,10 +262,18 @@ private fun ChannelsTab(servers: List<ServerUi>, go: (Screen) -> Unit) {
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
-                server.asked.forEach { _ ->
+                server.asked.forEach { asked ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 11.dp)) {
                         Text("A channel you asked to join", fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                        Text("Waiting for the owner to let you in", fontSize = 13.5.sp, fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (asked.trouble == null) {
+                            Text("Waiting for the owner to let you in", fontSize = 13.5.sp, fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else {
+                            Text(
+                                "The owner let you in, but what the server shows of the channel does not pass this phone's checks (${asked.trouble}). It is looked at again each time this phone collects.",
+                                fontSize = 13.5.sp,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
