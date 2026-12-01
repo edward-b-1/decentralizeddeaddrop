@@ -145,6 +145,8 @@ pub struct DeviceInfo {
     /// Registered but not yet approved.
     pub waiting: bool,
     pub operator: bool,
+    /// A server admin: appointed by an operator to help run the server.
+    pub admin: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -163,6 +165,9 @@ pub struct Member {
     /// the ones this device first saw for them, or are not signed by their device.
     /// Nothing is sent to them, and nothing they send can be opened.
     pub distrusted: bool,
+    /// The owner has made them an admin of the channel: they can make invites, let
+    /// people in and remove members.
+    pub admin: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -171,6 +176,9 @@ pub struct ChannelInfo {
     pub name: String,
     pub owner: String,
     pub owned_by_me: bool,
+    /// This device is the owner or an admin: it can make invites, let people in and
+    /// remove members.
+    pub managed_by_me: bool,
     /// Maximum message age, in seconds.
     pub max_age: u64,
     pub members: Vec<Member>,
@@ -205,6 +213,8 @@ pub struct WaysInInfo {
     pub tokens: bool,
     pub approval: bool,
     pub password_set: bool,
+    /// Any device may create channels, and not only the operators and server admins.
+    pub anyone_creates: bool,
 }
 
 /// Why a message did not go, and never will.
@@ -345,6 +355,16 @@ impl Session {
         self.account().operator()
     }
 
+    /// Whether an operator has made this device a server admin.
+    pub fn is_server_admin(&self) -> bool {
+        self.account().server_admin()
+    }
+
+    /// Whether the server lets this device create channels.
+    pub fn may_create(&self) -> bool {
+        self.account().may_create()
+    }
+
     /// False while the device is waiting for the operator's approval.
     pub fn is_approved(&self) -> bool {
         self.account().approved()
@@ -359,6 +379,7 @@ impl Session {
                 name: channel.name.clone(),
                 owner: channel.owner.clone(),
                 owned_by_me: channel.owner == account.device(),
+                managed_by_me: channel.manages(account.device()),
                 max_age: channel.max_age,
                 unlisted: channel.unlisted,
                 trouble: channel.trouble.clone(),
@@ -372,6 +393,7 @@ impl Session {
                         left_confirmed: channel.confirmed.contains(&member.device),
                         missing: channel.missing.contains(&member.device),
                         distrusted: channel.distrusted.contains(&member.device),
+                        admin: channel.admins.contains(&member.device),
                     })
                     .collect(),
             })
@@ -427,7 +449,8 @@ impl Session {
         self.change(|account, keys| account.invite_to_channel(keys, &channel, 1, 86_400)).map(|link| link.to_string())
     }
 
-    /// A link that lets one new device onto the server, good for a day. Operator only.
+    /// A link that lets one new device onto the server, good for a day. For operators
+    /// and server admins.
     pub fn invite_to_server(&self) -> Outcome<String> {
         self.change(|account, keys| account.invite_to_server(keys, 1, 86_400)).map(|link| link.to_string())
     }
@@ -448,6 +471,11 @@ impl Session {
 
     pub fn remove_member(&self, channel: String, device: String) -> Outcome<()> {
         self.change(|account, keys| account.remove(keys, &channel, &device))
+    }
+
+    /// Makes a member an admin of a channel, or takes that away. Owner only.
+    pub fn set_admin(&self, channel: String, device: String, admin: bool) -> Outcome<()> {
+        self.change(|account, keys| account.set_admin(keys, &channel, &device, admin))
     }
 
     pub fn set_max_age(&self, channel: String, max_age: u64) -> Outcome<()> {
@@ -563,12 +591,36 @@ impl Session {
 
     pub fn ways_in(&self) -> Outcome<WaysInInfo> {
         let ways = self.change(|account, keys| account.ways_in(keys))?;
-        Ok(WaysInInfo { open: ways.open, tokens: ways.tokens, approval: ways.approval, password_set: ways.password })
+        Ok(WaysInInfo {
+            open: ways.open,
+            tokens: ways.tokens,
+            approval: ways.approval,
+            password_set: ways.password,
+            anyone_creates: ways.anyone_creates,
+        })
     }
 
     pub fn set_ways_in(&self, open: bool, tokens: bool, approval: bool) -> Outcome<()> {
-        let ways = WaysIn { open, tokens, approval, password: false };
+        let ways = WaysIn { open, tokens, approval, password: false, anyone_creates: false };
         self.change(|account, keys| account.set_ways_in(keys, &ways))
+    }
+
+    /// Says whether any device may create channels, or only operators and server admins.
+    pub fn set_anyone_creates(&self, anyone: bool) -> Outcome<()> {
+        self.change(|account, keys| account.set_anyone_creates(keys, anyone))
+    }
+
+    /// Uses the operator token in a link, made on the machine the server runs on, to
+    /// make this device (already on the server) one of the people who run it. The link
+    /// must be for this session's server.
+    pub fn become_operator(&self, link: String) -> Outcome<()> {
+        let link = Link::parse(&link).ok_or(ClientError::BadLink)?;
+        self.change(|account, keys| account.become_operator(keys, &link))
+    }
+
+    /// Makes a device a server admin, or takes that away. Operator only.
+    pub fn set_server_admin(&self, device: String, admin: bool) -> Outcome<()> {
+        self.change(|account, keys| account.set_server_admin(keys, &device, admin))
     }
 
     /// Sets the server password, or removes it with null.
@@ -589,7 +641,12 @@ impl Session {
         let devices = self.change(|account, keys| account.devices(keys))?;
         Ok(devices
             .into_iter()
-            .map(|device| DeviceInfo { device: device.device, waiting: device.waiting, operator: device.operator })
+            .map(|device| DeviceInfo {
+                device: device.device,
+                waiting: device.waiting,
+                operator: device.operator,
+                admin: device.admin,
+            })
             .collect())
     }
 

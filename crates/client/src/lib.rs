@@ -76,6 +76,8 @@ pub enum ClientError {
     UnknownChannel,
     /// Only the channel's owner can do that.
     NotOwner,
+    /// Only the channel's owner or one of its admins can do that.
+    NotManager,
     /// The link is for a different server from this account's.
     WrongServer,
     Crypto(deaddrop_crypto::Error),
@@ -104,6 +106,7 @@ impl std::fmt::Display for ClientError {
             ClientError::MemberNotReady(device) => write!(f, "member {device} has not published their keys yet"),
             ClientError::UnknownChannel => f.write_str("no such channel"),
             ClientError::NotOwner => f.write_str("only the channel's owner can do that"),
+            ClientError::NotManager => f.write_str("only the channel's owner or one of its admins can do that"),
             ClientError::WrongServer => f.write_str("that link is for a different server"),
             ClientError::Crypto(error) => write!(f, "encryption: {error:?}"),
             ClientError::BadState => f.write_str("the saved state cannot be read"),

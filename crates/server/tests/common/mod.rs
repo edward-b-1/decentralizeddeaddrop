@@ -83,7 +83,22 @@ pub async fn call_from(
 }
 
 impl Server {
+    /// A server on which anyone may create channels, as most of these tests want.
     pub async fn new() -> Server {
+        let server = Server::installed().await;
+        server.let_anyone_create().await;
+        server
+    }
+
+    /// Says that any device may create channels, as the operator can from the app.
+    pub async fn let_anyone_create(&self) {
+        let body = json!({ "open": false, "tokens": true, "approval": false, "anyone_creates": true });
+        let (status, _) = self.as_phone(&self.operator, PUT, "/v1/operator/settings", Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A server as it is when first started: only the people who run it create channels.
+    pub async fn installed() -> Server {
         let (state, operator_token) = AppState::open(Store::in_memory().unwrap()).await.unwrap();
         let router = deaddropd::router(state.clone());
         let device = SoftDevice::new();
@@ -179,6 +194,25 @@ impl Server {
         self.as_phone(owner, PUT, &format!("/v1/channels/{channel}/roster"), Some(body)).await
     }
 
+    /// `owner` replaces the channel's record with one naming `admins`, at `version`, and
+    /// with it a new member list if one is given.
+    pub async fn put_record(
+        &self,
+        owner: &Phone,
+        channel: &str,
+        version: u64,
+        admins: &[&Phone],
+        roster: Option<&Roster>,
+    ) -> (StatusCode, Value) {
+        let mut record = channel_record(owner, channel, 3600, version);
+        record.admins = admins.iter().map(|admin| admin.id.clone()).collect();
+        let mut body = json!({ "channel": owner.device.seal(&record) });
+        if let Some(roster) = roster {
+            body["roster"] = json!(owner.device.seal(roster));
+        }
+        self.as_phone(owner, PUT, &format!("/v1/channels/{channel}"), Some(body)).await
+    }
+
     /// A channel owned by `owner` with `others` already let in (roster version 2).
     pub async fn channel_with(&self, owner: &Phone, max_age: u64, others: &[(&Phone, &str)]) -> String {
         let channel = self.channel(owner, max_age).await;
@@ -253,6 +287,7 @@ pub fn channel_record(owner: &Phone, id: &str, max_age: u64, version: u64) -> Ch
         max_age,
         version,
         issued: 1_800_000_000,
+        admins: Vec::new(),
     }
 }
 
@@ -266,7 +301,13 @@ pub fn roster(channel: &str, version: u64, members: &[(&Phone, &str)]) -> Roster
             .map(|(phone, name)| RosterMember { device: phone.id.clone(), name: (*name).to_owned(), since: 0 })
             .collect(),
         issued: 1_800_000_000,
+        by: String::new(),
     }
+}
+
+/// A member list that says `signer` signed it, as lists do now.
+pub fn roster_by(signer: &Phone, channel: &str, version: u64, members: &[(&Phone, &str)]) -> Roster {
+    Roster { by: signer.id.clone(), ..roster(channel, version, members) }
 }
 
 pub fn encoded(text: &str) -> String {

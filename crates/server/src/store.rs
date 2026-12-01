@@ -23,7 +23,9 @@ CREATE TABLE IF NOT EXISTS devices (
     agreement_key BLOB NOT NULL,
     agreement_sig BLOB NOT NULL,
     status        TEXT NOT NULL CHECK (status IN ('active', 'pending')),
-    operator      INTEGER NOT NULL DEFAULT 0
+    operator      INTEGER NOT NULL DEFAULT 0,
+    -- A server admin: appointed by an operator, to help with the day-to-day running.
+    admin         INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS challenges (
@@ -55,12 +57,15 @@ CREATE TABLE IF NOT EXISTS prekeys (
     UNIQUE (device, key)
 );
 
--- Invite tokens. scope is 'server' (a way in to the server) or a channel ID.
+-- Invite tokens. scope is 'server' (a way in to the server) or a channel ID. maker is
+-- the device that made a channel's invite (null: the channel's owner), whose phone is
+-- the only one that can check a request to join made with it.
 CREATE TABLE IF NOT EXISTS tokens (
     hash      BLOB PRIMARY KEY,
     scope     TEXT NOT NULL,
     uses_left INTEGER NOT NULL,
-    expires   INTEGER NOT NULL
+    expires   INTEGER NOT NULL,
+    maker     TEXT
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS channels (
@@ -72,11 +77,14 @@ CREATE TABLE IF NOT EXISTS channels (
     max_age        INTEGER NOT NULL,
     roster         TEXT NOT NULL,
     roster_sig     TEXT NOT NULL,
-    roster_version INTEGER NOT NULL
+    roster_version INTEGER NOT NULL,
+    -- The signing key of whoever signed the roster: the owner or an admin (null: the
+    -- owner). Kept here because an admin's device may be gone while their list stands.
+    roster_key     BLOB
 ) WITHOUT ROWID;
 
--- Who messages are delivered to: the devices in the owner's current roster, less any
--- that have left since it was signed (gone = 1).
+-- Who messages are delivered to: the devices in the current roster, less any that have
+-- left since it was signed (gone = 1).
 CREATE TABLE IF NOT EXISTS members (
     channel TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
     device  TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -98,32 +106,42 @@ CREATE TABLE IF NOT EXISTS leaves (
     PRIMARY KEY (channel, device)
 ) WITHOUT ROWID;
 
--- What a device is shown as proof that it is no longer in a channel: the owner's roster
--- that dropped it (closed = 0), or the owner's word that the channel is deleted
+-- What a device is shown as proof that it is no longer in a channel: the roster that
+-- dropped it (closed = 0), or the owner's word that the channel is deleted
 -- (records::Closed, closed = 1). Without one, a phone treats the channel's absence as
 -- this server's word and keeps its keys. A row goes when the device says it has seen
 -- it, when it expires, or with the device. It holds the owner's key and has no link to
 -- the channels table because it outlives the channel. Deleting a channel replaces the
 -- rosters kept here for it, so none outlives it.
+--
+-- A roster may be signed by an admin, so with one go the signer's key and the owner's
+-- channel record that names the admins (all null for a roster from before admins, which
+-- the owner signed).
 CREATE TABLE IF NOT EXISTS removals (
-    channel   TEXT NOT NULL,
-    device    TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    owner_key BLOB NOT NULL,
-    closed    INTEGER NOT NULL,
-    record    TEXT NOT NULL,
-    signature TEXT NOT NULL,
-    expires   INTEGER NOT NULL,
+    channel        TEXT NOT NULL,
+    device         TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    owner_key      BLOB NOT NULL,
+    closed         INTEGER NOT NULL,
+    record         TEXT NOT NULL,
+    signature      TEXT NOT NULL,
+    expires        INTEGER NOT NULL,
+    signer_key     BLOB,
+    channel_record TEXT,
+    channel_sig    TEXT,
     PRIMARY KEY (channel, device)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS removals_by_device ON removals(device);
 
 -- stamp: what the asker's phone made with the secret in its invite (keys::join_stamp),
--- for the owner's phone to check. This server never has the secret and cannot check it.
+-- for the phone that made the invite to check. This server never has the secret and
+-- cannot check it. maker: the device that made the invite (null: the channel's owner),
+-- which is the only one shown the request.
 CREATE TABLE IF NOT EXISTS join_requests (
     channel TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
     device  TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
     name    TEXT NOT NULL,
     stamp   TEXT NOT NULL DEFAULT '',
+    maker   TEXT,
     PRIMARY KEY (channel, device)
 ) WITHOUT ROWID;
 
@@ -171,15 +189,27 @@ impl Store {
         // Overwrite deleted rows with zeros instead of only unlinking them.
         conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
         conn.execute_batch(SCHEMA)?;
-        // A database from before join requests carried a stamp. Requests already in it
-        // have none, and the owner's phone will decline them.
-        let stamped: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('join_requests') WHERE name = 'stamp')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !stamped {
-            conn.execute_batch("ALTER TABLE join_requests ADD COLUMN stamp TEXT NOT NULL DEFAULT ''")?;
+        // Columns a database made by an earlier version lacks. Requests to join from
+        // before they carried a stamp have none, and the owner's phone will decline them.
+        // The rest are about server admins and channel admins, which did not exist.
+        for (table, column, kind) in [
+            ("join_requests", "stamp", "TEXT NOT NULL DEFAULT ''"),
+            ("join_requests", "maker", "TEXT"),
+            ("devices", "admin", "INTEGER NOT NULL DEFAULT 0"),
+            ("tokens", "maker", "TEXT"),
+            ("channels", "roster_key", "BLOB"),
+            ("removals", "signer_key", "BLOB"),
+            ("removals", "channel_record", "TEXT"),
+            ("removals", "channel_sig", "TEXT"),
+        ] {
+            let present: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                [table, column],
+                |row| row.get(0),
+            )?;
+            if !present {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+            }
         }
         Ok(Store { conn: Arc::new(Mutex::new(conn)) })
     }
@@ -221,7 +251,8 @@ pub fn delete_meta(db: &Connection, key: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Which ways in the server accepts (docs/PROTOCOL.md section 3).
+/// Which ways in the server accepts, and who may create channels on it
+/// (docs/PROTOCOL.md section 3).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Settings {
     /// Anyone who can reach the server may register.
@@ -233,11 +264,15 @@ pub struct Settings {
     /// Argon2id hash of the server password, if one is set.
     #[serde(default)]
     pub password_hash: Option<String>,
+    /// Any device on the server may create channels. Otherwise only its operators and
+    /// the server admins they appoint may.
+    #[serde(default)]
+    pub anyone_creates: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { open: false, tokens: true, approval: false, password_hash: None }
+        Settings { open: false, tokens: true, approval: false, password_hash: None, anyone_creates: false }
     }
 }
 
@@ -250,14 +285,29 @@ pub fn save_settings(db: &Connection, settings: &Settings) -> rusqlite::Result<(
     set_meta(db, "settings", &serde_json::to_string(settings).expect("settings are plain data"))
 }
 
-/// Makes an invite token for `scope`; only its hash is stored.
-pub fn create_token(db: &Connection, scope: &str, uses: i64, expires: i64) -> rusqlite::Result<String> {
+/// Makes an invite token for `scope`; only its hash is stored. `maker` is the device
+/// making an invite to a channel.
+pub fn create_token(
+    db: &Connection,
+    scope: &str,
+    uses: i64,
+    expires: i64,
+    maker: Option<&str>,
+) -> rusqlite::Result<String> {
     let token = random_token();
     db.execute(
-        "INSERT INTO tokens (hash, scope, uses_left, expires) VALUES (?1, ?2, ?3, ?4)",
-        params![sha256(&token), scope, uses, expires],
+        "INSERT INTO tokens (hash, scope, uses_left, expires, maker) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![sha256(&token), scope, uses, expires, maker],
     )?;
     Ok(token)
+}
+
+/// Which device made the invite `token`, if the token is known and one is on record.
+pub fn token_maker(db: &Connection, token: &str) -> rusqlite::Result<Option<String>> {
+    let found: Option<Option<String>> = db
+        .query_row("SELECT maker FROM tokens WHERE hash = ?1", params![sha256(token)], |row| row.get(0))
+        .optional()?;
+    Ok(found.flatten())
 }
 
 /// Spends one use of an invite token; false if it is unknown, used up, expired or for
@@ -304,20 +354,36 @@ pub fn keep_leave(
 /// why, keeps it, and leaves it to the person holding it to remove.
 pub const REMOVAL_SECONDS: i64 = 30 * 86_400;
 
-/// Keeps, for `device`, the owner's signed roster that dropped it from `channel`.
-pub fn keep_removal(
-    db: &Connection,
-    channel: &str,
-    device: &str,
-    owner_key: &[u8],
-    roster: &Signed,
-    now: i64,
-) -> rusqlite::Result<()> {
+/// What a device is shown as proof that a roster took it out of a channel: the roster,
+/// the key it was signed with, and the owner's channel record (with the owner's key)
+/// that says whether that signer is an admin.
+pub struct Removal<'a> {
+    pub owner_key: &'a [u8],
+    pub signer_key: &'a [u8],
+    pub record: &'a Signed,
+    pub roster: &'a Signed,
+}
+
+/// Keeps, for `device`, the proof that a roster dropped it from `channel`.
+pub fn keep_removal(db: &Connection, channel: &str, device: &str, proof: &Removal, now: i64) -> rusqlite::Result<()> {
     db.execute(
-        "INSERT INTO removals (channel, device, owner_key, closed, record, signature, expires)
-         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)
-         ON CONFLICT (channel, device) DO UPDATE SET owner_key = ?3, closed = 0, record = ?4, signature = ?5, expires = ?6",
-        params![channel, device, owner_key, roster.record, roster.signature, now.saturating_add(REMOVAL_SECONDS)],
+        "INSERT INTO removals
+            (channel, device, owner_key, closed, record, signature, expires, signer_key, channel_record, channel_sig)
+         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (channel, device) DO UPDATE SET
+            owner_key = ?3, closed = 0, record = ?4, signature = ?5, expires = ?6,
+            signer_key = ?7, channel_record = ?8, channel_sig = ?9",
+        params![
+            channel,
+            device,
+            proof.owner_key,
+            proof.roster.record,
+            proof.roster.signature,
+            now.saturating_add(REMOVAL_SECONDS),
+            proof.signer_key,
+            proof.record.record,
+            proof.record.signature
+        ],
     )?;
     Ok(())
 }

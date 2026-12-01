@@ -365,7 +365,7 @@ fun ChannelDetailsScreen(channel: ChannelUi, server: ServerUi?, back: () -> Unit
             naming = false
             runner.run {
                 if (!Servers.setMyName(channel.slot, channel.id, name)) {
-                    notice = "Asked. Names are part of the member list, which only the channel's owner signs. Their phone makes the change when it is next connected."
+                    notice = "Asked. Names are part of the signed member list. The channel's owner's phone makes the change when it is next connected."
                 }
             }
         }
@@ -457,12 +457,13 @@ fun ChannelDetailsScreen(channel: ChannelUi, server: ServerUi?, back: () -> Unit
             "Members",
             detail = listOfNotNull(
                 "You own this channel".takeIf { channel.ownedByMe },
+                "You are an admin of this channel".takeIf { channel.managedByMe && !channel.ownedByMe },
                 channel.members.count { it.distrusted }.takeIf { it > 0 }?.let { if (it == 1) "One member's keys do not check out" else "$it members' keys do not check out" },
             ).joinToString(" · ").ifEmpty { null },
             value = channel.members.count { !it.hasLeft }.toString(),
             onClick = { go(Screen.Members(channel.key)) },
         )
-        if (channel.ownedByMe) {
+        if (channel.managedByMe) {
             Item("Invite someone", detail = "Make a link or QR code", onClick = {
                 runner.run { invite = Servers.inviteToChannel(channel.slot, channel.id) }
             })
@@ -489,19 +490,25 @@ fun MembersScreen(channel: ChannelUi, back: () -> Unit, go: (Screen) -> Unit) {
             member?.hasLeft == true -> "The server says they have left, but their phone did not confirm it. This takes them off the member list. To come back they would need a new invite."
             member?.distrusted == true -> "Their keys do not check out, so nothing is being sent to them already. This takes them off the member list."
             else -> "They stop receiving messages at once, and cannot read anything sent from now on."
-        }
+        } + if (member?.admin == true) " They stop being an admin of this channel too." else ""
         Confirm("Remove $name?", effect, "Remove", onNo = { removing = null }, onYes = {
             removing = null
             runner.run { Servers.removeMember(channel.slot, channel.id, device) }
         })
     }
     Page(title = "Members", subtitle = channel.name, onBack = back) {
-        Note("Tap someone to see the safety number you share with them.")
+        Note(
+            if (channel.ownedByMe) "Tap someone to see the safety number you share with them, or to make them an admin."
+            else "Tap someone to see the safety number you share with them.",
+        )
+        if (channel.members.any { it.admin }) {
+            Note("An admin can make invites, let people in and remove members. Only the owner can make or remove an admin, rename the channel or delete it.")
+        }
         if (channel.members.any { it.distrusted }) {
             Note(
                 "\"Keys do not check out\" means the keys the server gives for that member are not the ones this phone first saw for them, or are not signed by their phone. " +
                     "Nothing you send goes to them, and what they send cannot be opened here. The rest of the channel is not affected. " +
-                    if (channel.ownedByMe) "You can remove them." else "The channel's owner can remove them.",
+                    if (channel.managedByMe) "You can remove them." else "The channel's owner or an admin can remove them.",
                 color = MaterialTheme.colorScheme.error,
             )
         }
@@ -511,6 +518,7 @@ fun MembersScreen(channel: ChannelUi, back: () -> Unit, go: (Screen) -> Unit) {
                 detail = listOfNotNull(
                     "You".takeIf { member.isMe },
                     "Owner".takeIf { member.device == channel.owner },
+                    "Admin".takeIf { member.admin },
                     when {
                         member.leftConfirmed -> "Has left"
                         member.missing -> "No longer on this server"
@@ -523,9 +531,11 @@ fun MembersScreen(channel: ChannelUi, back: () -> Unit, go: (Screen) -> Unit) {
                 onClick = if (member.isMe || member.hasLeft) null else ({ go(Screen.Safety(channel.key, member.device)) }),
                 end = {
                     // Someone who has left by their own signed word goes off the list by
-                    // itself. Anyone else stays until the owner removes them: the server
-                    // saying they have gone is not enough to sign them out.
-                    if (channel.ownedByMe && !channel.unlisted && member.device != channel.owner && !member.leftConfirmed) {
+                    // itself. Anyone else stays until the owner or an admin removes them:
+                    // the server saying they have gone is not enough to sign them out.
+                    // Only the owner can remove an admin, and nobody the owner.
+                    val mayRemove = channel.ownedByMe || (channel.managedByMe && !member.admin)
+                    if (mayRemove && !channel.unlisted && !member.isMe && member.device != channel.owner && !member.leftConfirmed) {
                         TextButton(onClick = { removing = member.device }, enabled = !runner.busy) {
                             Text("Remove", color = MaterialTheme.colorScheme.error)
                         }
@@ -650,7 +660,7 @@ fun NewChannelScreen(servers: List<ServerUi>, back: () -> Unit, created: (String
         Heading("The channel")
         OutlinedTextField(name, { name = it.take(64) }, Modifier.fillMaxWidth(), label = { Text("Channel name") }, singleLine = true)
         OutlinedTextField(myName, { myName = it.take(32) }, Modifier.fillMaxWidth().padding(top = 10.dp), label = { Text("Your name in this channel") }, singleLine = true)
-        Note("You will own this channel: only you can let people in, remove them, or delete it. Messages wait on the server for up to 24 hours; you can change that afterwards.")
+        Note("You will own this channel: you let people in and remove them, and can make other members admins to do that too. Only you can rename or delete it. Messages wait on the server for up to 24 hours; you can change that afterwards.")
         Note("The server can see the channel's name and who is in it, but never what is said.")
     }
 }
@@ -664,7 +674,7 @@ fun JoinChannelScreen(initialLink: String, back: () -> Unit, openLink: (String) 
     var scanning by rememberSaveable { mutableStateOf(false) }
     if (scanning) {
         BackHandler { scanning = false }
-        ScanScreen("Scan an invite", "Point the camera at the invite code on the channel owner's phone.", back = { scanning = false }) {
+        ScanScreen("Scan an invite", "Point the camera at the invite code on the phone of whoever invited you.", back = { scanning = false }) {
             scanning = false
             openLink(it)
         }
@@ -700,11 +710,11 @@ fun JoinChannelScreen(initialLink: String, back: () -> Unit, openLink: (String) 
     ) {
         if (asked) {
             Text("Asked", Modifier.padding(top = 18.dp), fontSize = 17.sp, fontWeight = FontWeight.Medium)
-            Note("The channel's owner has been asked. It appears in your list as soon as they let you in.")
+            Note("Whoever invited you has been asked. The channel appears in your list as soon as they let you in.")
             return@Page
         }
         Primary("Scan a QR code", Modifier.fillMaxWidth().padding(top = 14.dp)) { scanning = true }
-        Note("Scan the invite on the channel owner's phone, or paste the link they sent you.")
+        Note("Scan the invite on the phone of whoever invited you, or paste the link they sent you.")
         OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(), label = { Text("Or paste a link") }, minLines = 3, maxLines = 5)
         if (problem != null) Text(problem, Modifier.padding(top = 8.dp), fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
         OutlinedTextField(myName, { myName = it.take(32) }, Modifier.fillMaxWidth().padding(top = 10.dp), label = { Text("Your name in this channel") }, singleLine = true)
@@ -812,6 +822,15 @@ fun SafetyScreen(channel: ChannelUi, device: String, back: () -> Unit) {
             detail = if (member.verified) "Marked as checked on this phone" else "Switch on once you have",
             end = { Switch(member.verified, { on -> runner.run { Servers.setVerified(channel.slot, device, on) } }, enabled = !runner.busy) },
         )
+        if (channel.ownedByMe && !channel.unlisted) {
+            Item(
+                "Admin of this channel",
+                detail = if (member.admin) "${member.name} can make invites, let people in and remove members" else "Lets ${member.name} make invites, let people in and remove members",
+                end = { Switch(member.admin, { on -> runner.run { Servers.setAdmin(channel.slot, channel.id, device, on) } }, enabled = !runner.busy) },
+            )
+        } else if (member.admin) {
+            Item("Admin of this channel", detail = "${member.name} can make invites, let people in and remove members")
+        }
         Item("Their device ID", detail = device)
         Note("If the numbers differ, the device listed as ${member.name} is not the phone in their hand. Do not rely on this channel for anything private, and tell its owner.")
         Note("${member.name} gets a new number if they move to a new phone or join the server again.")

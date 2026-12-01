@@ -1,6 +1,6 @@
-//! Signed records: a channel's settings and member list and its deletion, signed by its
-//! owner, and what a device signs for itself (its messaging keys, and its word that it
-//! is leaving).
+//! Signed records: a channel's settings and its deletion, signed by its owner; its member
+//! list, signed by its owner or by an admin the owner has named in those settings; and
+//! what a device signs for itself (its messaging keys, and its word that it is leaving).
 //!
 //! A record travels as the exact JSON text that was signed, plus the signature
 //! ([`Signed`]). Readers verify the signature over that text and only then parse it, so
@@ -76,12 +76,25 @@ pub struct ChannelRecord {
     pub version: u64,
     /// Unix seconds, as set by the owner's device.
     pub issued: i64,
+    /// Device IDs of the members the owner has made admins: besides the owner, the only
+    /// devices whose signature on a member list counts. Because this record is signed by
+    /// the owner alone, nobody else can make an admin. Absent (nobody) in records signed
+    /// by versions up to 0.1.1.
+    #[serde(default)]
+    pub admins: Vec<String>,
 }
 
 impl Record for ChannelRecord {
     const CONTEXT: &'static str = "deaddrop/channel/v1";
     fn format_version(&self) -> u32 {
         self.v
+    }
+}
+
+impl ChannelRecord {
+    /// Whether `device` may sign this channel's member list: its owner or one of its admins.
+    pub fn manages(&self, device: &str) -> bool {
+        device == self.owner || self.admins.iter().any(|admin| admin == device)
     }
 }
 
@@ -98,9 +111,9 @@ pub struct RosterMember {
     pub since: u64,
 }
 
-/// The complete member list of a channel, signed by its owner. Every membership change
-/// is a new roster with a higher version. Because readers never accept a lower version,
-/// a server can neither add a member nor keep a removed one.
+/// The complete member list of a channel, signed by its owner or by one of its admins.
+/// Every membership change is a new roster with a higher version. Because readers never
+/// accept a lower version, a server can neither add a member nor keep a removed one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Roster {
     pub v: u32,
@@ -108,6 +121,10 @@ pub struct Roster {
     pub version: u64,
     pub members: Vec<RosterMember>,
     pub issued: i64,
+    /// Device ID of whoever signed this list. Absent (empty) in rosters signed by versions
+    /// up to 0.1.1, which only the owner could sign.
+    #[serde(default)]
+    pub by: String,
 }
 
 impl Record for Roster {
@@ -117,12 +134,35 @@ impl Record for Roster {
     }
 }
 
+/// Checks a signed member list the way every phone must before believing it. `record` is
+/// the channel's record, already checked against the owner's key, and `signer_key_der` is
+/// the key the list is offered under.
+///
+/// The key must belong to the owner or to an admin the record names; the list must be
+/// signed by it, say so itself, and be this channel's; and it must list the owner and
+/// every admin. That last rule is what stops an admin signing the owner, or another
+/// admin, out: only the owner can, by first signing a record that no longer names them.
+pub fn open_roster(record: &ChannelRecord, signer_key_der: &[u8], signed: &Signed) -> Result<Roster, RecordError> {
+    let signer = keys::device_id(signer_key_der);
+    if !record.manages(&signer) {
+        return Err(RecordError::BadSignature);
+    }
+    let roster: Roster = signed.open(signer_key_der)?;
+    let named = if roster.by.is_empty() { record.owner.as_str() } else { roster.by.as_str() };
+    let lists = |device: &str| roster.members.iter().any(|member| member.device == device);
+    let stands = roster.channel == record.id
+        && named == signer
+        && lists(&record.owner)
+        && record.admins.iter().all(|admin| lists(admin));
+    if stands { Ok(roster) } else { Err(RecordError::BadSignature) }
+}
+
 /// A member's own word that they are leaving a channel, signed with their device's
 /// signing key (the one its device ID is the hash of).
 ///
-/// Only the owner signs the member list, and the owner's phone drops a member from it
-/// without being asked only on the strength of one of these. A server that merely says
-/// someone has left gets nothing signed.
+/// Only the owner and the admins sign the member list, and their phones drop a member
+/// from it without being asked only on the strength of one of these. A server that
+/// merely says someone has left gets nothing signed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Leave {
     pub v: u32,
@@ -193,27 +233,21 @@ pub fn open_closed(channel: &str, owner: &str, owner_key_der: &[u8], signed: &Si
     Ok(closed)
 }
 
-/// Checks a roster offered as proof that the owner has taken `device` out of a channel:
-/// the key is the one the channel's owner is named after, the roster is signed by it and
-/// is this channel's, it is newer than the roster `device` last saw itself in
+/// Checks a roster offered as proof that `device` has been taken out of a channel: it
+/// passes [`open_roster`] under `record` (the channel's record, already checked against
+/// the owner's key), it is newer than the roster `device` last saw itself in
 /// (`held_version`), and it does not list `device`.
 ///
 /// "Newer" is what stops a server offering a roster from before the device was let in.
 pub fn open_removal(
-    channel: &str,
-    owner: &str,
+    record: &ChannelRecord,
     device: &str,
     held_version: u64,
-    owner_key_der: &[u8],
+    signer_key_der: &[u8],
     signed: &Signed,
 ) -> Result<Roster, RecordError> {
-    if keys::device_id(owner_key_der) != owner {
-        return Err(RecordError::BadSignature);
-    }
-    let roster: Roster = signed.open(owner_key_der)?;
-    let removed = roster.channel == channel
-        && roster.version > held_version
-        && !roster.members.iter().any(|member| member.device == device);
+    let roster = open_roster(record, signer_key_der, signed)?;
+    let removed = roster.version > held_version && !roster.members.iter().any(|member| member.device == device);
     if removed { Ok(roster) } else { Err(RecordError::BadSignature) }
 }
 
@@ -259,8 +293,8 @@ pub fn prekey_message(device: &str, key: &str) -> Vec<u8> {
 /// them: the signing key really is the one `device` is named after, the record is
 /// signed by it, and the record is about that device.
 ///
-/// With `device` taken from an owner-signed roster, this is the chain that ties the
-/// keys messages are encrypted to back to the channel owner's signature.
+/// With `device` taken from a roster that passed [`open_roster`], this is the chain that
+/// ties the keys messages are encrypted to back to the channel owner's signature.
 pub fn open_messaging_keys(
     device: &str,
     signing_key_der: &[u8],

@@ -26,7 +26,7 @@ use crate::store::{self, sha256};
 const CHALLENGE_SECONDS: i64 = 120;
 const SESSION_SECONDS: i64 = 3600;
 
-const NOT_ACCEPTED: ApiError = ApiError::forbidden("not accepted");
+pub(crate) const NOT_ACCEPTED: ApiError = ApiError::forbidden("not accepted");
 const SIGN_IN_FAILED: ApiError = ApiError::new(StatusCode::UNAUTHORIZED, "sign-in failed");
 
 /// The device a request comes from. Taking this as a handler argument is what makes a
@@ -34,46 +34,89 @@ const SIGN_IN_FAILED: ApiError = ApiError::new(StatusCode::UNAUTHORIZED, "sign-i
 pub struct Auth {
     pub device: String,
     pub operator: bool,
+    /// A server admin: appointed by an operator to help run the server.
+    pub admin: bool,
 }
 
 impl Auth {
     pub fn require_operator(&self) -> ApiResult<()> {
         if self.operator { Ok(()) } else { Err(ApiError::forbidden("operator only")) }
     }
+
+    /// For what an operator and the server admins they appoint may both do.
+    pub fn require_staff(&self) -> ApiResult<()> {
+        if self.operator || self.admin {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden("only the people who run this server can do that"))
+        }
+    }
+
+    /// What this device is on the server, for its own phone.
+    pub fn roles(&self, settings: &store::Settings) -> Value {
+        json!({
+            "operator": self.operator,
+            "admin": self.admin,
+            "may_create": self.operator || self.admin || settings.anyone_creates,
+        })
+    }
+}
+
+fn bearer(parts: &Parts) -> ApiResult<&str> {
+    parts
+        .headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or(ApiError::unauthorized())
 }
 
 impl FromRequestParts<AppState> for Auth {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Auth> {
-        let token = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .ok_or(ApiError::unauthorized())?;
-        authenticate(state, token).await
+        authenticate(state, bearer(parts)?).await
+    }
+}
+
+/// A signed-in device that may still be waiting for approval. Only presenting an
+/// operator token takes this (an operator token outranks approval, as it does when a
+/// new device registers with one). Everything else takes [`Auth`].
+pub struct Registered(pub Auth);
+
+impl FromRequestParts<AppState> for Registered {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Registered> {
+        Ok(Registered(signed_in(state, bearer(parts)?).await?.0))
     }
 }
 
 pub async fn authenticate(state: &AppState, token: &str) -> ApiResult<Auth> {
+    match signed_in(state, token).await? {
+        (auth, true) => Ok(auth),
+        (_, false) => Err(ApiError::forbidden("awaiting approval")),
+    }
+}
+
+/// The device a session token belongs to, and whether it has been let onto the server.
+async fn signed_in(state: &AppState, token: &str) -> ApiResult<(Auth, bool)> {
     let hash = sha256(token);
     let now = state.clock.now();
     state
         .store
         .run(move |db| {
-            let found: Option<(String, String, bool)> = db
+            let found: Option<(String, String, bool, bool)> = db
                 .query_row(
-                    "SELECT d.id, d.status, d.operator FROM sessions s JOIN devices d ON d.id = s.device
+                    "SELECT d.id, d.status, d.operator, d.admin FROM sessions s JOIN devices d ON d.id = s.device
                      WHERE s.token_hash = ?1 AND s.expires > ?2",
                     params![hash, now],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
             match found {
                 None => Err(ApiError::unauthorized()),
-                Some((_, status, _)) if status != "active" => Err(ApiError::forbidden("awaiting approval")),
-                Some((device, _, operator)) => Ok(Auth { device, operator }),
+                Some((device, status, operator, admin)) => Ok((Auth { device, operator, admin }, status == "active")),
             }
         })
         .await
@@ -280,9 +323,14 @@ pub async fn open_session(State(state): State<AppState>, Json(body): Json<Sessio
     Ok(Json(json!({ "token": token, "expires_in": SESSION_SECONDS })))
 }
 
-/// `GET /v1/devices/me`
-pub async fn me(auth: Auth) -> Json<Value> {
-    Json(json!({ "device_id": auth.device, "operator": auth.operator }))
+/// `GET /v1/devices/me`: the caller's ID and what it is on this server. Registering
+/// says whether a new device became an operator, but that answer can be lost on the way
+/// and nothing said then stays true for ever, so this is where a phone finds out.
+pub async fn me(State(state): State<AppState>, auth: Auth) -> ApiResult<Json<Value>> {
+    let settings = state.store.run(|db| Ok(store::load_settings(db)?)).await?;
+    let mut reply = auth.roles(&settings);
+    reply["device_id"] = json!(auth.device);
+    Ok(Json(reply))
 }
 
 #[derive(Deserialize, Default)]

@@ -16,7 +16,9 @@ USAGE:
     serve            Run the server (the default).
     fingerprint      Print the server's fingerprint, which phones use to recognise it.
     operator-token   Issue a new one-time operator token, replacing any unused one.
-                     The next device to register with it becomes an operator.
+                     The next device to use it becomes an operator: a new device by
+                     joining with it, or one already on the server by opening the
+                     same link or scanning the same code, which keeps its channels.
 
 OPTIONS:
     --db FILE               Database file [default: deaddrop.db]
@@ -245,6 +247,6 @@ fn print_link(public: &str, fingerprint: &str, operator_token: Option<&str>) {
 }
 
 fn print_operator_token(token: &str) {
-    println!("Operator token (shown once; the first device to register with it runs this server):");
+    println!("Operator token (shown once; the first device to use it runs this server):");
     println!("    {token}");
 }

@@ -101,7 +101,9 @@ async fn joining_needs_an_invite_and_the_owners_signature() {
 
     server.ask_to_join(&owner, &channel, &joiner, "Joiner").await;
     let (_, mine) = server.as_phone(&joiner, GET, "/v1/channels", None).await;
-    assert_eq!(mine, json!({ "channels": [], "requests": [channel], "removed": [] }), "asking is not joining");
+    let me = json!({ "operator": false, "admin": false, "may_create": true });
+    let nothing_yet = json!({ "channels": [], "requests": [channel], "removed": [], "me": me });
+    assert_eq!(mine, nothing_yet, "asking is not joining");
     let (status, _) = server.as_phone(&joiner, GET, &format!("/v1/channels/{channel}/members"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
@@ -340,11 +342,17 @@ async fn a_member_taken_out_is_kept_the_owners_roster_until_they_have_seen_it() 
     assert_eq!((shown.len(), &shown[0]["id"]), (1, &json!(channel)));
     let key = unb64(shown[0]["owner_key"].as_str().unwrap()).unwrap();
     let signed: Signed = serde_json::from_value(shown[0]["roster"].clone()).unwrap();
-    assert_eq!(open_removal(&channel, &owner.id, &member.id, 3, &key, &signed), Ok(alone));
-    // A phone checks it, and would not take it from before it was let in or about anyone else.
-    assert!(open_removal(&channel, &owner.id, &member.id, 4, &key, &signed).is_err());
-    assert!(open_removal(&channel, &owner.id, &owner.id, 3, &key, &signed).is_err());
-    assert!(open_removal(&channel, &member.id, &member.id, 3, &key, &signed).is_err());
+    // With it comes the owner's record, which says whose signature on a roster counts.
+    let record: Signed = serde_json::from_value(shown[0]["channel"].clone()).unwrap();
+    let record: ChannelRecord = record.open(&key).unwrap();
+    assert_eq!(shown[0]["roster_key"], shown[0]["owner_key"], "the owner signed this one");
+    assert_eq!(open_removal(&record, &member.id, 3, &key, &signed), Ok(alone));
+    // A phone checks it, and would not take it from before it was let in, about anyone
+    // else, or for a channel that is somebody else's.
+    assert!(open_removal(&record, &member.id, 4, &key, &signed).is_err());
+    assert!(open_removal(&record, &owner.id, 3, &key, &signed).is_err());
+    let another = ChannelRecord { owner: member.id.clone(), ..record.clone() };
+    assert!(open_removal(&another, &member.id, 3, &key, &signed).is_err());
 
     // It is there until the member's phone says it has seen it. Nobody else can say so.
     let seen = format!("/v1/channels/{channel}/removal");

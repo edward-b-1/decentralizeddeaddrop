@@ -7,7 +7,7 @@ use deaddrop_core::encoding::{b64, is_base32, random_id, random_token, unb64};
 use deaddrop_core::keys;
 use deaddrop_core::records::{
     ChannelRecord, Closed, Leave, Roster, RosterMember, Signed, SignedKey, open_closed, open_leave,
-    open_messaging_keys, open_removal,
+    open_messaging_keys, open_removal, open_roster,
 };
 use deaddrop_crypto::{Error as CryptoError, Incoming, Messenger};
 use reqwest::Method;
@@ -38,7 +38,8 @@ pub struct WayIn {
     pub password: Option<String>,
 }
 
-/// Which ways onto a server are switched on (docs/PROTOCOL.md section 3).
+/// Which ways onto a server are switched on (docs/PROTOCOL.md section 3), and who may
+/// create channels on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaysIn {
     pub open: bool,
@@ -46,11 +47,15 @@ pub struct WaysIn {
     pub approval: bool,
     /// Whether a server password is set.
     pub password: bool,
+    /// Whether any device may create channels, and not only the operators and the server
+    /// admins. Read here, and set with [`Account::set_anyone_creates`].
+    pub anyone_creates: bool,
 }
 
 /// A channel as this device knows it. Everything here has been checked against the
-/// owner's signature. If the server's latest account of the channel failed a check
-/// (`trouble`), this is the channel as it stood when it last passed.
+/// owner's signature, or against an admin's whom the owner's signature names. If the
+/// server's latest account of the channel failed a check (`trouble`), this is the
+/// channel as it stood when it last passed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: String,
@@ -61,7 +66,11 @@ pub struct Channel {
     pub max_age: u64,
     pub record_version: u64,
     pub roster_version: u64,
-    /// Everyone in the owner's signed roster.
+    /// The members the owner has made admins: with the owner, the only ones whose
+    /// signature on the member list counts.
+    #[serde(default)]
+    pub admins: Vec<String>,
+    /// Everyone in the signed roster.
     pub members: Vec<RosterMember>,
     /// Members no longer taking part, though the roster still lists them: everyone in
     /// `confirmed` and `missing`, and anyone the server says has left. Nothing is sent
@@ -101,15 +110,23 @@ impl Channel {
     pub fn name_of(&self, device: &str) -> Option<&str> {
         self.members.iter().find(|member| member.device == device).map(|member| member.name.as_str())
     }
+
+    /// Whether `device` may let people in and take them out: the owner or an admin.
+    pub fn manages(&self, device: &str) -> bool {
+        device == self.owner || self.admins.iter().any(|admin| admin == device)
+    }
 }
 
-/// A device registered on a server, as its operator sees it: an ID and nothing else.
+/// A device registered on a server, as the people who run it see it: an ID, and whether
+/// it is one of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerDevice {
     pub device: String,
     /// Registered but not yet approved.
     pub waiting: bool,
     pub operator: bool,
+    /// A server admin: appointed by an operator to help run the server.
+    pub admin: bool,
 }
 
 /// How long to wait before asking the same member for the same channel's keys again.
@@ -151,8 +168,8 @@ pub enum Event {
     ChannelsChanged,
 }
 
-/// An invite this device made to a channel it owns: the secret a request to join must
-/// be stamped with. Kept until it has let in as many devices as it was made for, or
+/// An invite this device made to a channel it owns or is an admin of: the secret a
+/// request to join must be stamped with. Kept until it has let in as many devices as it was made for, or
 /// until it has run out with nobody still asking under it.
 #[derive(Clone, Serialize, Deserialize)]
 struct Invite {
@@ -274,6 +291,10 @@ pub struct Account {
     device: String,
     server_id: String,
     operator: bool,
+    /// A server admin, by an operator's appointment. Like `operator` and `may_create`,
+    /// this is the server's word, asked for again with every sync.
+    admin: bool,
+    may_create: bool,
     keys_published: bool,
     session: Option<Session>,
     messenger: Messenger,
@@ -301,6 +322,10 @@ struct Saved {
     device: String,
     server_id: String,
     operator: bool,
+    #[serde(default)]
+    admin: bool,
+    #[serde(default)]
+    may_create: bool,
     keys_published: bool,
     messenger: String,
     channels: Vec<Channel>,
@@ -344,6 +369,24 @@ fn signed(value: &Value, what: &'static str) -> Result<Signed, ClientError> {
     serde_json::from_value(value.clone()).map_err(|_| ClientError::Untrusted(what))
 }
 
+/// Checks a channel's record as the server shows it (`shown["channel"]`, with the
+/// owner's key in `shown["owner_key"]`): the key must be the one `owner` names, and the
+/// record must be signed by it and be about this channel. Returns it with the key.
+fn checked_record(shown: &Value, channel: &str, owner: &str) -> Result<(ChannelRecord, Vec<u8>), ClientError> {
+    let owner_key =
+        shown["owner_key"].as_str().and_then(unb64).ok_or(ClientError::Untrusted("the owner's key is missing"))?;
+    if keys::device_id(&owner_key) != owner {
+        return Err(ClientError::Untrusted("the channel is not owned by who the invite says"));
+    }
+    let record: ChannelRecord = signed(&shown["channel"], "the channel's details are missing")?
+        .open(&owner_key)
+        .map_err(|_| ClientError::Untrusted("the channel's details are not signed by its owner"))?;
+    if record.id != channel || record.owner != owner {
+        return Err(ClientError::Untrusted("the channel's details are for another channel"));
+    }
+    Ok((record, owner_key))
+}
+
 impl Account {
     // ------------------------------------------------------------------ getting in
 
@@ -365,7 +408,17 @@ impl Account {
         } else if let Some(password) = &way_in.password {
             body["password"] = json!(password);
         }
-        let reply = api.call(Method::POST, "/v1/devices", None, Some(body))?;
+        // If the answer is lost on the way, the server may have this device already, and
+        // an operator token is then spent. Asking again with the same keys is safe: the
+        // server answers for the device it has.
+        let mut tries = 0;
+        let reply = loop {
+            tries += 1;
+            match api.call(Method::POST, "/v1/devices", None, Some(body.clone())) {
+                Err(ClientError::Unreachable) if tries < 3 => {}
+                other => break other?,
+            }
+        };
 
         let device = keys::device_id(&keys.signing_key_der());
         let mut account = Account {
@@ -375,6 +428,8 @@ impl Account {
             device,
             server_id,
             operator: reply["operator"] == true,
+            admin: false,
+            may_create: false,
             keys_published: false,
             session: None,
             channels: BTreeMap::new(),
@@ -387,9 +442,59 @@ impl Account {
             asked_keys: HashMap::new(),
         };
         if reply["status"] == "active" {
-            account.publish_keys(keys)?;
+            // The server has this device now, so the account is kept even if the rest
+            // cannot be done this minute: [`Account::sync`] finishes it. Throwing the
+            // account away here would leave the server with a device nobody holds.
+            match account.publish_keys(keys).and_then(|()| account.learn_roles(keys)) {
+                Err(error) if never(&error).is_some() => return Err(error),
+                _ => {}
+            }
         }
         Ok(account)
+    }
+
+    /// Asks the server what this device is on it.
+    fn learn_roles(&mut self, keys: &dyn DeviceKeys) -> Result<(), ClientError> {
+        let me = self.request(keys, Method::GET, "/v1/devices/me", None)?;
+        self.set_roles(&me);
+        Ok(())
+    }
+
+    /// Uses an operator token, made on the machine the server runs on, to make this
+    /// device one of the server's operators. It keeps its identity and its channels,
+    /// where joining again with the token would mean starting as a new device. If it
+    /// was still waiting for approval, the token lets it in as well.
+    ///
+    /// The token is shown only to the server the link is for, which must be this
+    /// account's: any other server could use it there.
+    pub fn become_operator(&mut self, keys: &dyn DeviceKeys, link: &Link) -> Result<(), ClientError> {
+        if link.server.fingerprint != self.address.fingerprint {
+            return Err(ClientError::WrongServer);
+        }
+        let token = link.server_token.as_ref().ok_or(ClientError::BadLink)?;
+        let me = self.request(keys, Method::POST, "/v1/operator/claim", Some(json!({ "token": token })))?;
+        self.set_roles(&me);
+        if !self.keys_published {
+            // The token is spent and the role is this device's now, whatever happens
+            // here: [`Account::sync`] finishes the job if this cannot be done just yet.
+            match self.publish_keys(keys) {
+                Err(error) if never(&error).is_some() => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the server's word for what this device is on it. Returns whether it is news.
+    fn set_roles(&mut self, me: &Value) -> bool {
+        let (Some(operator), Some(admin), Some(may_create)) =
+            (me["operator"].as_bool(), me["admin"].as_bool(), me["may_create"].as_bool())
+        else {
+            return false;
+        };
+        let news = (operator, admin, may_create) != (self.operator, self.admin, self.may_create);
+        (self.operator, self.admin, self.may_create) = (operator, admin, may_create);
+        news
     }
 
     pub fn address(&self) -> &ServerAddress {
@@ -400,9 +505,21 @@ impl Account {
         &self.device
     }
 
-    /// Whether this device runs the server.
+    /// Whether this device runs the server: it used an operator token, when it joined
+    /// or since ([`Account::become_operator`]).
     pub fn operator(&self) -> bool {
         self.operator
+    }
+
+    /// Whether an operator has made this device a server admin, to help run the server.
+    pub fn server_admin(&self) -> bool {
+        self.admin
+    }
+
+    /// Whether the server lets this device create channels. The people who run a server
+    /// always may.
+    pub fn may_create(&self) -> bool {
+        self.may_create || self.operator || self.admin
     }
 
     /// False while the device is still waiting for the operator's approval.
@@ -550,7 +667,26 @@ impl Account {
             tokens: reply["tokens"] == true,
             approval: reply["approval"] == true,
             password: reply["password"] == true,
+            anyone_creates: reply["anyone_creates"] == true,
         })
+    }
+
+    /// Says whether any device may create channels on the server, or only its operators
+    /// and server admins. Operator only.
+    pub fn set_anyone_creates(&mut self, keys: &dyn DeviceKeys, anyone: bool) -> Result<(), ClientError> {
+        let ways = self.ways_in(keys)?;
+        let body = json!({
+            "open": ways.open, "tokens": ways.tokens, "approval": ways.approval, "anyone_creates": anyone,
+        });
+        self.request(keys, Method::PUT, "/v1/operator/settings", Some(body))?;
+        Ok(())
+    }
+
+    /// Makes a device on the server a server admin, or takes that away. Operator only.
+    pub fn set_server_admin(&mut self, keys: &dyn DeviceKeys, device: &str, admin: bool) -> Result<(), ClientError> {
+        let path = format!("/v1/operator/devices/{device}/admin");
+        self.request(keys, Method::PUT, &path, Some(json!({ "admin": admin })))?;
+        Ok(())
     }
 
     /// Switches ways in on and off (`password` is ignored here: see
@@ -567,7 +703,7 @@ impl Account {
         Ok(())
     }
 
-    /// Devices registered and waiting for approval. Operator only.
+    /// Devices registered and waiting for approval. For operators and server admins.
     pub fn waiting_devices(&mut self, keys: &dyn DeviceKeys) -> Result<Vec<String>, ClientError> {
         let reply = self.request(keys, Method::GET, "/v1/operator/devices", None)?;
         let devices = reply["devices"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -578,8 +714,8 @@ impl Account {
             .collect())
     }
 
-    /// Every device registered on the server. Operator only. The server knows devices
-    /// by ID alone: names exist only inside channels.
+    /// Every device registered on the server. For operators and server admins. The
+    /// server knows devices by ID alone: names exist only inside channels.
     pub fn devices(&mut self, keys: &dyn DeviceKeys) -> Result<Vec<ServerDevice>, ClientError> {
         let reply = self.request(keys, Method::GET, "/v1/operator/devices", None)?;
         let devices = reply["devices"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -590,18 +726,20 @@ impl Account {
                     device: device["device_id"].as_str()?.to_owned(),
                     waiting: device["status"] == "pending",
                     operator: device["operator"] == true,
+                    admin: device["admin"] == true,
                 })
             })
             .collect())
     }
 
-    /// Approves a waiting device. Operator only.
+    /// Approves a waiting device. For operators and server admins.
     pub fn approve_device(&mut self, keys: &dyn DeviceKeys, device: &str) -> Result<(), ClientError> {
         self.request(keys, Method::POST, &format!("/v1/operator/devices/{device}/approve"), None)?;
         Ok(())
     }
 
-    /// Removes a device from the server altogether. Operator only.
+    /// Removes a device from the server altogether. For operators and server admins,
+    /// though a server admin cannot remove an operator or another server admin.
     pub fn remove_device(&mut self, keys: &dyn DeviceKeys, device: &str) -> Result<(), ClientError> {
         self.request(keys, Method::DELETE, &format!("/v1/operator/devices/{device}"), None)?;
         Ok(())
@@ -609,7 +747,8 @@ impl Account {
 
     // ------------------------------------------------------------------ channels
 
-    /// Creates a channel owned by this device. Returns its ID.
+    /// Creates a channel owned by this device. Returns its ID. The server may keep this
+    /// for the people who run it ([`Account::may_create`]).
     pub fn create_channel(
         &mut self,
         keys: &dyn DeviceKeys,
@@ -626,9 +765,17 @@ impl Account {
             max_age,
             version: 1,
             issued: now(),
+            admins: Vec::new(),
         };
         let members = vec![RosterMember { device: self.device.clone(), name: my_name.to_owned(), since: 1 }];
-        let roster = Roster { v: 1, channel: id.clone(), version: 1, members: members.clone(), issued: now() };
+        let roster = Roster {
+            v: 1,
+            channel: id.clone(),
+            version: 1,
+            members: members.clone(),
+            issued: now(),
+            by: self.device.clone(),
+        };
         let body = json!({
             "channel": Signed::seal(&record, |message| keys.sign(message)),
             "roster": Signed::seal(&roster, |message| keys.sign(message)),
@@ -644,6 +791,7 @@ impl Account {
                 max_age,
                 record_version: 1,
                 roster_version: 1,
+                admins: Vec::new(),
                 members,
                 left: Vec::new(),
                 confirmed: Vec::new(),
@@ -661,11 +809,18 @@ impl Account {
         if found.owner == self.device { Ok(found) } else { Err(ClientError::NotOwner) }
     }
 
-    /// A link that lets its holder ask to join this channel. Owner only.
+    /// A channel this device owns or is an admin of.
+    fn managed(&self, channel: &str) -> Result<&Channel, ClientError> {
+        let found = self.channels.get(channel).ok_or(ClientError::UnknownChannel)?;
+        if found.manages(&self.device) { Ok(found) } else { Err(ClientError::NotManager) }
+    }
+
+    /// A link that lets its holder ask to join this channel. For the owner and admins.
     ///
     /// The link holds a secret made here and remembered here, which the server never
     /// sees. Whoever asks with the link stamps their request with it, and that stamp is
-    /// what [`Account::join_requests`] goes by. Save the state afterwards: an invite
+    /// what [`Account::join_requests`] goes by: so a request made with this link is this
+    /// device's to answer, and no other admin's. Save the state afterwards: an invite
     /// this device has forgotten lets nobody in.
     pub fn invite_to_channel(
         &mut self,
@@ -674,12 +829,12 @@ impl Account {
         uses: u32,
         ttl_seconds: u64,
     ) -> Result<Link, ClientError> {
-        self.owned(channel)?;
+        let owner = self.managed(channel)?.owner.clone();
         let body = json!({ "uses": uses, "ttl": ttl_seconds });
         let reply = self.request(keys, Method::POST, &format!("/v1/channels/{channel}/invites"), Some(body))?;
         let invite = ChannelInvite {
             channel: channel.to_owned(),
-            owner: self.device.clone(),
+            owner,
             token: text(&reply["token"], "invite")?,
             secret: random_token(),
         };
@@ -693,7 +848,7 @@ impl Account {
         Ok(Link { server: self.address.clone(), server_token: None, channel: Some(invite) })
     }
 
-    /// A link that lets a new device onto the server. Operator only.
+    /// A link that lets a new device onto the server. For operators and server admins.
     pub fn invite_to_server(
         &mut self,
         keys: &dyn DeviceKeys,
@@ -728,11 +883,13 @@ impl Account {
         Ok(())
     }
 
-    /// Who is asking to join a channel this device owns.
+    /// Who is asking to join a channel this device owns or is an admin of, with an
+    /// invite this device made.
     ///
     /// Only requests stamped with an invite this device made are returned: the device
     /// and the name in each are the ones the invite's holder stamped, not merely what
-    /// the server says. Anything else the server lists is declined.
+    /// the server says. The server shows each inviter their own, and anything else it
+    /// lists here is declined.
     pub fn join_requests(&mut self, keys: &dyn DeviceKeys, channel: &str) -> Result<Vec<JoinRequest>, ClientError> {
         Ok(self.stamped_requests(keys, channel)?.into_iter().map(|(request, _)| request).collect())
     }
@@ -744,7 +901,7 @@ impl Account {
         keys: &dyn DeviceKeys,
         channel: &str,
     ) -> Result<Vec<(JoinRequest, String)>, ClientError> {
-        self.owned(channel)?;
+        self.managed(channel)?;
         let reply = self.request(keys, Method::GET, &format!("/v1/channels/{channel}/join-requests"), None)?;
         let (mut stamped, mut unstamped) = (Vec::new(), Vec::new());
         for entry in reply["requests"].as_array().map(Vec::as_slice).unwrap_or_default() {
@@ -788,7 +945,7 @@ impl Account {
         let requests = self.stamped_requests(keys, channel)?;
         let found = requests.into_iter().find(|(request, _)| request.device == device);
         let (request, secret) = found.ok_or(ClientError::Refused { status: 404, message: "no such request".into() })?;
-        let current = self.owned(channel)?;
+        let current = self.managed(channel)?;
         // They are a member from the roster this makes. If they were in the channel
         // before and are still listed, this entry takes the old one's place.
         let since = current.roster_version + 1;
@@ -805,11 +962,58 @@ impl Account {
         Ok(())
     }
 
-    /// Removes a member, by signing a new roster without them.
+    /// Removes a member, by signing a new roster without them. For the owner and
+    /// admins, though only the owner can remove an admin, and nobody the owner.
     pub fn remove(&mut self, keys: &dyn DeviceKeys, channel: &str, device: &str) -> Result<(), ClientError> {
-        let mut members = self.owned(channel)?.members.clone();
+        let current = self.managed(channel)?;
+        if device == current.owner {
+            return Err(ClientError::Invalid("a channel's owner cannot be removed from it"));
+        }
+        let mut members = current.members.clone();
         members.retain(|member| member.device != device);
         self.publish_roster(keys, channel, members)
+    }
+
+    /// Makes a member an admin of a channel, or takes that away. Owner only.
+    ///
+    /// An admin can make invites, let people in and remove members. Who the admins are
+    /// is part of the channel's details, which only the owner signs, so nobody else can
+    /// make one. Taking it away comes with a member list newly signed by the owner, in
+    /// case the one in force was signed by the admin who is one no longer.
+    pub fn set_admin(
+        &mut self,
+        keys: &dyn DeviceKeys,
+        channel: &str,
+        device: &str,
+        admin: bool,
+    ) -> Result<(), ClientError> {
+        let current = self.owned(channel)?.clone();
+        let mut admins = current.admins.clone();
+        admins.retain(|held| held != device);
+        if admin {
+            if device == current.owner || current.name_of(device).is_none() {
+                return Err(ClientError::Invalid("only a member of the channel can be made an admin of it"));
+            }
+            admins.push(device.to_owned());
+        }
+        if admins == current.admins {
+            return Ok(());
+        }
+        let members = (!admin).then(|| current.members.clone());
+        self.publish_record(keys, channel, &current.name, current.max_age, admins, members)
+    }
+
+    /// The next member list for `current`, signed by this device.
+    fn signed_roster(&self, keys: &dyn DeviceKeys, current: &Channel, members: Vec<RosterMember>) -> Signed {
+        let roster = Roster {
+            v: 1,
+            channel: current.id.clone(),
+            version: current.roster_version + 1,
+            members,
+            issued: now(),
+            by: self.device.clone(),
+        };
+        Signed::seal(&roster, |message| keys.sign(message))
     }
 
     fn publish_roster(
@@ -818,13 +1022,25 @@ impl Account {
         channel: &str,
         mut members: Vec<RosterMember>,
     ) -> Result<(), ClientError> {
-        let current = self.owned(channel)?.clone();
+        let current = self.managed(channel)?.clone();
+        let mine = current.owner == self.device;
         // Anyone who has left, by their own signed word, is dropped from the signed
-        // list at the same time. Nobody is dropped on the server's word alone.
-        members.retain(|member| !current.confirmed.contains(&member.device));
-        let roster =
-            Roster { v: 1, channel: channel.to_owned(), version: current.roster_version + 1, members, issued: now() };
-        let body = json!({ "roster": Signed::seal(&roster, |message| keys.sign(message)) });
+        // list at the same time. Nobody is dropped on the server's word alone. An admin
+        // who has left is the owner's to drop: a list must have every admin in it.
+        members.retain(|member| {
+            !current.confirmed.contains(&member.device) || (!mine && current.admins.contains(&member.device))
+        });
+        // An admin who is no longer to be a member is no longer to be an admin, and
+        // that takes the owner's signature on the channel's details as well.
+        let listed = |admin: &String| members.iter().any(|member| member.device == *admin);
+        let admins: Vec<String> = current.admins.iter().filter(|admin| listed(admin)).cloned().collect();
+        if admins != current.admins {
+            if !mine {
+                return Err(ClientError::NotOwner);
+            }
+            return self.publish_record(keys, channel, &current.name, current.max_age, admins, Some(members));
+        }
+        let body = json!({ "roster": self.signed_roster(keys, &current, members) });
         self.request(keys, Method::PUT, &format!("/v1/channels/{channel}/roster"), Some(body))?;
         self.refresh_channel(keys, channel, &current.owner)?;
         Ok(())
@@ -832,17 +1048,17 @@ impl Account {
 
     /// Changes a channel's maximum message age. Owner only.
     pub fn set_max_age(&mut self, keys: &dyn DeviceKeys, channel: &str, max_age: u64) -> Result<(), ClientError> {
-        let name = self.owned(channel)?.name.clone();
-        self.publish_record(keys, channel, &name, max_age)
+        let current = self.owned(channel)?.clone();
+        self.publish_record(keys, channel, &current.name, max_age, current.admins, None)
     }
 
     /// Renames a channel. Owner only.
     pub fn rename_channel(&mut self, keys: &dyn DeviceKeys, channel: &str, name: &str) -> Result<(), ClientError> {
-        let max_age = self.owned(channel)?.max_age;
+        let current = self.owned(channel)?.clone();
         if !valid_name(name, 64) {
             return Err(ClientError::Invalid("a channel's name is 1 to 64 characters"));
         }
-        self.publish_record(keys, channel, name, max_age)
+        self.publish_record(keys, channel, name, current.max_age, current.admins, None)
     }
 
     /// The safety number this device shares with another (`keys::safety_number`).
@@ -852,9 +1068,9 @@ impl Account {
 
     /// Changes this device's name in a channel. Returns whether it is done already.
     ///
-    /// Names are part of the member list, which only the owner signs. The owner's own
-    /// name changes at once. Anyone else's request travels to the owner as a sealed
-    /// message, and the owner's phone signs the new list when it next collects.
+    /// Names are part of the signed member list. The owner's own name changes at once.
+    /// Anyone else's request travels to the owner as a sealed message, and the owner's
+    /// phone signs the new list when it next collects.
     pub fn set_my_name(
         &mut self,
         keys: &dyn DeviceKeys,
@@ -896,12 +1112,16 @@ impl Account {
         Ok(true)
     }
 
+    /// As the owner: signs and publishes the channel's details and, if `members` is
+    /// given, a new member list to take effect with them in one step.
     fn publish_record(
         &mut self,
         keys: &dyn DeviceKeys,
         channel: &str,
         name: &str,
         max_age: u64,
+        admins: Vec<String>,
+        members: Option<Vec<RosterMember>>,
     ) -> Result<(), ClientError> {
         let current = self.owned(channel)?.clone();
         let record = ChannelRecord {
@@ -912,8 +1132,12 @@ impl Account {
             max_age,
             version: current.record_version + 1,
             issued: now(),
+            admins,
         };
-        let body = json!({ "channel": Signed::seal(&record, |message| keys.sign(message)) });
+        let mut body = json!({ "channel": Signed::seal(&record, |message| keys.sign(message)) });
+        if let Some(members) = members {
+            body["roster"] = json!(self.signed_roster(keys, &current, members));
+        }
         self.request(keys, Method::PUT, &format!("/v1/channels/{channel}"), Some(body))?;
         self.refresh_channel(keys, channel, &current.owner)?;
         Ok(())
@@ -922,7 +1146,8 @@ impl Account {
     /// Leaves a channel, forgetting every key held for it.
     ///
     /// The server is given this device's signed word that it is leaving, which is what
-    /// lets the owner's phone take it off the member list without the owner being asked.
+    /// lets the owner's phone, or an admin's, take it off the member list without anyone
+    /// being asked.
     ///
     /// A channel the server no longer shows this device ([`Channel::unlisted`]) is simply
     /// forgotten: there is nobody to tell.
@@ -1018,25 +1243,16 @@ impl Account {
         owner: &str,
     ) -> Result<(ChannelRecord, Vec<u8>), ClientError> {
         let shown = self.request(keys, Method::GET, &format!("/v1/channels/{channel}"), None)?;
-        let owner_key =
-            shown["owner_key"].as_str().and_then(unb64).ok_or(ClientError::Untrusted("the owner's key is missing"))?;
-        if keys::device_id(&owner_key) != owner {
-            return Err(ClientError::Untrusted("the channel is not owned by who the invite says"));
-        }
-        let record: ChannelRecord = signed(&shown["channel"], "channel record")?
-            .open(&owner_key)
-            .map_err(|_| ClientError::Untrusted("the channel's details are not signed by its owner"))?;
-        if record.id != channel || record.owner != owner {
-            return Err(ClientError::Untrusted("the channel's details are for another channel"));
-        }
-        Ok((record, owner_key))
+        checked_record(&shown, channel, owner)
     }
 
     /// Brings one channel up to date. Returns whether anything changed.
     ///
-    /// Nothing is taken on trust: the record and the roster must be signed by `owner`
-    /// and never older than what is already held, and each member's messaging keys must
-    /// be signed by the key their device ID in the roster is the hash of.
+    /// Nothing is taken on trust: the record must be signed by `owner`; the roster must
+    /// be signed by `owner` or by an admin that record names, and list them all; neither
+    /// may be older than what is already held, nor differ from it under the same
+    /// version; and each member's messaging keys must be signed by the key their device
+    /// ID in the roster is the hash of.
     ///
     /// If the record or the roster fails, the channel is not touched and the error says
     /// why. If one member's keys fail, that is about that member alone: they are listed
@@ -1050,18 +1266,39 @@ impl Account {
     /// checked here, counts as them having gone.
     fn refresh_channel(&mut self, keys: &dyn DeviceKeys, channel: &str, owner: &str) -> Result<bool, ClientError> {
         let before = self.channels.get(channel).cloned();
-        let (record, owner_key) = self.verified_record(keys, channel, owner)?;
+        // The record and the roster come in one answer, because each is checked against
+        // the other.
         let view = self.request(keys, Method::GET, &format!("/v1/channels/{channel}/members"), None)?;
-        let roster: Roster = signed(&view["roster"], "the member list is missing")?
-            .open(&owner_key)
-            .map_err(|_| ClientError::Untrusted("the member list is not signed by the channel's owner"))?;
-        if roster.channel != channel || !roster.members.iter().any(|member| member.device == self.device) {
-            return Err(ClientError::Untrusted("the member list is for another channel, or leaves this device out"));
+        let (record, _) = checked_record(&view, channel, owner)?;
+        let roster_key = view["roster_key"]
+            .as_str()
+            .and_then(unb64)
+            .ok_or(ClientError::Untrusted("the key the member list was signed with is missing"))?;
+        let roster = open_roster(&record, &roster_key, &signed(&view["roster"], "the member list is missing")?).map_err(
+            |_| {
+                ClientError::Untrusted(
+                    "the member list is not signed by the channel's owner or one of its admins, or leaves one of them out",
+                )
+            },
+        )?;
+        if !roster.members.iter().any(|member| member.device == self.device) {
+            return Err(ClientError::Untrusted("the member list leaves this device out"));
         }
-        if let Some(held) = &before
-            && (record.version < held.record_version || roster.version < held.roster_version)
-        {
-            return Err(ClientError::Untrusted("the server offered an older version than one already seen"));
+        if let Some(held) = &before {
+            if record.version < held.record_version || roster.version < held.roster_version {
+                return Err(ClientError::Untrusted("the server offered an older version than one already seen"));
+            }
+            // Under one version there is one record and one list. With more than one
+            // person able to sign a list, two could be signed under the same version,
+            // and a server must not be able to show this device first one and then the other.
+            let same_record = record.version > held.record_version
+                || (record.name == held.name && record.max_age == held.max_age && record.admins == held.admins);
+            let same_roster = roster.version > held.roster_version || roster.members == held.members;
+            if !(same_record && same_roster) {
+                return Err(ClientError::Untrusted(
+                    "the server offered something different under a version already seen",
+                ));
+            }
         }
         let mut left: Vec<String> = view["left"]
             .as_array()
@@ -1137,6 +1374,7 @@ impl Account {
             max_age: record.max_age,
             record_version: record.version,
             roster_version: roster.version,
+            admins: record.admins,
             members: roster.members,
             left,
             confirmed,
@@ -1151,16 +1389,29 @@ impl Account {
         Ok(changed)
     }
 
-    /// Brings one channel up to date and, on its owner's phone, signs a member list
-    /// without anyone who has left by their own signed word. A member the server only
-    /// says has left, or whose device it no longer shows, stays in the list until the
-    /// owner removes them: what the server says is never what gets someone signed out.
+    /// Brings one channel up to date and, on its owner's phone or an admin's, signs a
+    /// member list without anyone who has left by their own signed word. A member the
+    /// server only says has left, or whose device it no longer shows, stays in the list
+    /// until someone removes them: what the server says is never what gets someone
+    /// signed out.
     fn refresh_one(&mut self, keys: &dyn DeviceKeys, channel: &str, owner: &str) -> Result<bool, ClientError> {
         let changed = self.refresh_channel(keys, channel, owner)?;
-        let held = self.channels.get(channel).filter(|held| held.owner == self.device && !held.confirmed.is_empty());
-        let Some(members) = held.map(|held| held.members.clone()) else { return Ok(changed) };
-        self.publish_roster(keys, channel, members)?;
-        Ok(true)
+        let Some(held) = self.channels.get(channel).filter(|held| held.manages(&self.device)) else {
+            return Ok(changed);
+        };
+        // An admin who has left is the owner's alone to sign out.
+        let mine = held.owner == self.device;
+        if !held.confirmed.iter().any(|device| mine || !held.admins.contains(device)) {
+            return Ok(changed);
+        }
+        let members = held.members.clone();
+        match self.publish_roster(keys, channel, members) {
+            Ok(()) => Ok(true),
+            // Another phone that may sign the list got there first, most likely. This is
+            // housekeeping, and what is true now shows the next time this device looks.
+            Err(error @ ClientError::Refused { .. }) if never(&error).is_some() => Ok(changed),
+            Err(error) => Err(error),
+        }
     }
 
     /// Notes why a channel was not believed. A channel already held stays as it was
@@ -1193,7 +1444,7 @@ impl Account {
         };
         let (mine, still_asking) = (ids("channels"), ids("requests"));
 
-        let mut changed = false;
+        let mut changed = self.set_roles(&list["me"]);
         for channel in &mine {
             // Who should own it: what is already held, or what the invite said.
             let owner = self.channels.get(channel).map(|held| held.owner.clone());
@@ -1242,17 +1493,43 @@ impl Account {
         Ok(changed || self.asked.len() != asking_before)
     }
 
-    /// Whether what the server offers proves, by the owner's signature, that this
-    /// device is out of a channel it holds: the channel is deleted, or a roster newer
-    /// than the one held does not list this device.
+    /// Whether what the server offers proves, by signature, that this device is out of a
+    /// channel it holds: the owner has signed that the channel is deleted, or a roster
+    /// newer than the one held, signed by the owner or an admin, does not list this
+    /// device.
+    ///
+    /// Whether the roster's signer is an admin is settled by the owner's channel record
+    /// that comes with the proof, which must be no older than the one held. A proof from
+    /// before there were admins has neither that nor the signer's key: its roster must
+    /// then be the owner's own.
     fn removal_proved(&self, held: &Channel, proof: &Value) -> bool {
         let Some(key) = proof["owner_key"].as_str().and_then(unb64) else { return false };
         if let Ok(closed) = serde_json::from_value::<Signed>(proof["closed"].clone()) {
             return open_closed(&held.id, &held.owner, &key, &closed).is_ok();
         }
-        serde_json::from_value::<Signed>(proof["roster"].clone()).is_ok_and(|roster| {
-            open_removal(&held.id, &held.owner, &self.device, held.roster_version, &key, &roster).is_ok()
-        })
+        let Ok(roster) = serde_json::from_value::<Signed>(proof["roster"].clone()) else { return false };
+        let record = if proof["channel"].is_null() {
+            if keys::device_id(&key) != held.owner {
+                return false;
+            }
+            ChannelRecord {
+                v: 1,
+                id: held.id.clone(),
+                name: held.name.clone(),
+                owner: held.owner.clone(),
+                max_age: held.max_age,
+                version: held.record_version,
+                issued: 0,
+                admins: Vec::new(),
+            }
+        } else {
+            match checked_record(proof, &held.id, &held.owner) {
+                Ok((record, _)) if record.version >= held.record_version => record,
+                _ => return false,
+            }
+        };
+        let signer = proof["roster_key"].as_str().and_then(unb64).unwrap_or(key);
+        open_removal(&record, &self.device, held.roster_version, &signer, &roster).is_ok()
     }
 
     // ------------------------------------------------------------------ sending
@@ -1608,6 +1885,8 @@ impl Account {
             device: self.device.clone(),
             server_id: self.server_id.clone(),
             operator: self.operator,
+            admin: self.admin,
+            may_create: self.may_create,
             keys_published: self.keys_published,
             messenger: b64(&self.messenger.to_bytes()),
             channels: self.channels.values().cloned().collect(),
@@ -1634,6 +1913,8 @@ impl Account {
             device: saved.device,
             server_id: saved.server_id,
             operator: saved.operator,
+            admin: saved.admin,
+            may_create: saved.may_create,
             keys_published: saved.keys_published,
             session: None,
             messenger: Messenger::from_bytes(&messenger).map_err(|_| ClientError::BadState)?,

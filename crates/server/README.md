@@ -20,12 +20,14 @@ deaddropd operator-token [--db FILE] [--public HOST:PORT]
 
 On first start the server prints:
 - its **fingerprint**, which phones use to recognise it;
-- a one-time **operator token**: the first device to register with it runs the server;
+- a one-time **operator token**: the first device to use it runs the server;
 - with `--public`, a ready-made `deaddrop://` link holding both, and the same link as a QR
   code drawn in the terminal, to scan with the app.
 
 `operator-token` issues a new token (for a lost operator phone, or a second operator);
-with `--public` it prints the link and QR code too.
+with `--public` it prints the link and QR code too. A new phone joins with it. A phone
+already on the server opens the same link or scans the same code, and becomes an
+operator while keeping its channels.
 `fingerprint` prints the fingerprint again.
 
 By default the server listens on this computer only. To be reachable, give it an address
@@ -104,24 +106,29 @@ covers `<context>\n<record>` where the context is `deaddrop/channel/v1` or
 | POST | `/v1/devices` | anyone | Register: `signing_key`, `agreement_key`, `agreement_sig`, and `token` or `password` if needed |
 | POST | `/v1/sessions/challenge` | anyone | `device_id` → `challenge` |
 | POST | `/v1/sessions` | anyone | `device_id`, `challenge`, `signature` over `deaddrop/session/v1\n<server_id>\n<challenge>` → session `token` (one hour) |
-| GET | `/v1/devices/me` | device | Who am I |
+| GET | `/v1/devices/me` | device | Who am I, and what am I here: `device_id`, `operator`, `admin`, `may_create` |
 | DELETE | `/v1/devices/me` | device | Delete this device, its memberships and the channels it owns. Optional `leaves`: a signed leave for each channel it is in, kept for those channels' owners. Optional `closed`: a signed closed record for each channel it owns, kept for those channels' members |
 
 A device ID is base32 of the first ten bytes of SHA-256 of the signing key. `agreement_sig`
 is the signing key's signature over `deaddrop/agreement-key/v1\n<base64 agreement key>`.
 
-### Operator
+### Operators and server admins
 
-| Method | Path | Purpose |
-|---|---|---|
-| GET, PUT | `/v1/operator/settings` | `open`, `tokens`, `approval` |
-| PUT | `/v1/operator/password` | `{"password": "..."}` sets it, `null` removes it |
-| POST | `/v1/operator/invites` | `uses`, `ttl` (seconds) → `token` |
-| GET | `/v1/operator/devices` | Every device and its status |
-| POST | `/v1/operator/devices/{device}/approve` | Approve a pending device |
-| DELETE | `/v1/operator/devices/{device}` | Remove a device from the server |
+An operator used an operator token: when it registered, or since. A server admin is a
+device an operator has appointed. "Staff" below means either.
 
-A new server accepts invite tokens only.
+| Method | Path | Who | Purpose |
+|---|---|---|---|
+| POST | `/v1/operator/claim` | device, even one waiting for approval | `{"token": "..."}`: an operator token makes the caller an operator (and lets it in, if it was waiting) and is spent. Anything else is refused. Answers with `operator`, `admin`, `may_create` |
+| GET, PUT | `/v1/operator/settings` | operator | `open`, `tokens`, `approval`, and `anyone_creates` (left as it is when a PUT does not mention it) |
+| PUT | `/v1/operator/password` | operator | `{"password": "..."}` sets it, `null` removes it |
+| PUT | `/v1/operator/devices/{device}/admin` | operator | `{"admin": true}` makes the device a server admin, `false` takes that away |
+| POST | `/v1/operator/invites` | staff | `uses`, `ttl` (seconds) → `token` |
+| GET | `/v1/operator/devices` | staff | Every device, its status, and whether it is an `operator` or an `admin` |
+| POST | `/v1/operator/devices/{device}/approve` | staff | Approve a pending device |
+| DELETE | `/v1/operator/devices/{device}` | staff | Remove a device from the server. A server admin cannot remove an operator or another server admin |
+
+A new server accepts invite tokens only, and lets only its staff create channels.
 
 **Wrong server passwords** are limited to ten in ten minutes per network address (per /64
 network for IPv6). After that the address is refused the password way in until ten
@@ -134,17 +141,17 @@ caller appears to come from the proxy, and the limit becomes one shared limit.
 
 | Method | Path | Who | Purpose |
 |---|---|---|---|
-| GET | `/v1/channels` | device | My channels, my open join requests, and proof for each channel I am no longer in (`removed`) |
-| POST | `/v1/channels` | device | Create: signed `channel` record and a signed `roster` naming only the owner |
+| GET | `/v1/channels` | device | My channels, my open join requests, proof for each channel I am no longer in (`removed`), and what I am on this server (`me`: `operator`, `admin`, `may_create`) |
+| POST | `/v1/channels` | staff, or anyone if `anyone_creates` | Create: signed `channel` record and a signed `roster` naming only the owner |
 | GET | `/v1/channels/{channel}` | device | Signed record, owner's key, roster version |
-| PUT | `/v1/channels/{channel}` | owner | New signed record (higher version) |
+| PUT | `/v1/channels/{channel}` | owner | New signed record (higher version): name, maximum message age, `admins`. Optional `roster`: a new signed roster put in force in the same step |
 | DELETE | `/v1/channels/{channel}` | owner | Delete the channel and its queue. `closed`: the owner's signed closed record (optional, for versions up to 0.1.1) |
-| POST | `/v1/channels/{channel}/invites` | owner | `uses`, `ttl` → `token` |
+| POST | `/v1/channels/{channel}/invites` | owner, admin | `uses`, `ttl` → `token` |
 | POST | `/v1/channels/{channel}/join-requests` | device | Ask to join: `token`, `name`, `stamp` |
-| GET | `/v1/channels/{channel}/join-requests` | owner | Who is asking, with their stamps and keys |
-| DELETE | `/v1/channels/{channel}/join-requests/{device}` | owner | Decline |
-| PUT | `/v1/channels/{channel}/roster` | owner | New signed roster (higher version): the only way to add or remove members |
-| GET | `/v1/channels/{channel}/members` | member | Signed roster, who has left since (`left`), what the leavers signed (`leaves`), every member's keys |
+| GET | `/v1/channels/{channel}/join-requests` | owner, admin | Who is asking with an invite the caller made, with their stamps and keys |
+| DELETE | `/v1/channels/{channel}/join-requests/{device}` | owner, admin | Decline (an admin: a request made with their own invite) |
+| PUT | `/v1/channels/{channel}/roster` | owner, admin | New signed roster (higher version), signed by the caller and saying so (`by`) |
+| GET | `/v1/channels/{channel}/members` | member | Signed channel record and the owner's key, signed roster and the key it was signed with (`roster_key`), who has left since (`left`), what the leavers signed (`leaves`), every member's keys |
 | DELETE | `/v1/channels/{channel}/members/me` | member | Leave. `leave`: the member's signed leave (optional, for versions up to 0.1.1) |
 | DELETE | `/v1/channels/{channel}/removal` | device | I have seen the proof that I am out of this channel; stop keeping it |
 
@@ -153,6 +160,15 @@ never sees (HMAC-SHA256 over `deaddrop/join/v1\n<channel>\n<device>\n<name>`, ba
 The server keeps it and hands it to the owner, whose phone lets in only a request whose
 stamp it can check. The server cannot check one, make one, or move one to another device
 or name.
+
+**Admins.** The channel record lists the device IDs of the channel's admins, and only
+the owner signs it. A roster is accepted from the owner or an admin, must be signed by
+whoever sends it, and must list the owner and every admin: so to take an admin out, or
+to stop someone being an admin whose roster is the one in force, the owner sends the new
+record and a new roster in one `PUT /v1/channels/{channel}`. Each invite is its maker's:
+a request to join is shown only to whoever made the invite it came with, since only
+their phone can check its stamp. When someone stops being an admin, their invites and
+the requests made with them are deleted.
 
 A new roster may list anyone in the roster it replaces and anyone who has asked to join,
 and nobody else. Delivery starts only for those who asked: a member who has left stays
@@ -165,11 +181,13 @@ server checks a leave before keeping it, keeps it with the signing key (the devi
 be deleted by the time anyone reads it), and deletes it when the owner's roster no
 longer lists the member or lets them back in.
 
-**Proof of removal.** A phone gives up a channel's keys only on the owner's signature,
-so the server keeps one for each phone that needs it and lists them as `removed` in
-`GET /v1/channels`: `{"id", "owner_key", "roster"}` with the owner's roster that dropped
-the device, or `{"id", "owner_key", "closed"}` with the owner's closed record
-(`deaddrop/closed/v1`: the channel) when the channel is deleted. A member who left gets
+**Proof of removal.** A phone gives up a channel's keys only on a signature, so the
+server keeps one for each phone that needs it and lists them as `removed` in
+`GET /v1/channels`: `{"id", "owner_key", "roster", "roster_key", "channel"}` with the
+roster that dropped the device, the key it was signed with, and the owner's channel
+record that says whether that signer is an admin; or `{"id", "owner_key", "closed"}`
+with the owner's closed record (`deaddrop/closed/v1`: the channel) when the channel is
+deleted. A member who left gets
 none; their phone gave the channel up itself. A proof is deleted when the device says it
 has seen it, when the device is let back in or deleted, or after 30 days. Deleting a
 channel replaces the rosters kept this way for it with the closed record, or simply

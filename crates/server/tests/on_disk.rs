@@ -31,6 +31,7 @@ async fn file_server(directory: &Path, max_age: u64) -> (Server, Phone, Phone, S
     assert_eq!(call(&router, POST, "/v1/devices", None, Some(body)).await.0, StatusCode::CREATED);
     let token = sign_in(&router, &state, &device).await.unwrap();
     let server = Server { state, router, operator: Phone { id: device.device_id(), device, token } };
+    server.let_anyone_create().await;
     let (owner, member) = (server.phone().await, server.phone().await);
     let channel = server.channel_with(&owner, max_age, &[(&member, "Member")]).await;
     (server, owner, member, channel)

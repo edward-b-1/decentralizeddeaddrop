@@ -89,10 +89,45 @@ after that the device proves itself by signing a challenge with its key (as Pock
 Methods can be combined (e.g. invite token *and* approval).
 
 **The operator.** On first start the server prints a one-time **operator token**. The first
-device to present it becomes the operator and manages the server from the app (tokens,
-approvals, limits). The same actions are available from a command line on the server.
+device to present it becomes an operator and manages the server from the app. A new token
+can be made at any time on the machine the server runs on (`deaddropd operator-token`),
+and the next device to use it becomes an operator too: a new device by registering with
+it, or a device already on the server by presenting it once signed in
+(`POST /v1/operator/claim`). The second keeps its identity, the channels it owns and its
+place in the others, which joining afresh would not; this is how a second phone takes
+over when the operator's is lost. Either way the token is spent. So who runs a server is
+decided by whoever has the machine, who could read and change its database anyway.
+Nothing in the app makes an operator without a token from the machine: a stolen,
+unlocked operator's phone cannot make another.
 
-Being allowed onto a server grants nothing inside it. Channels have their own gate (§5).
+Only an operator token does anything when presented that way. An invite to the server is
+refused and stays unused. A phone shows the token only to the server whose fingerprint
+is in the same link, since any other server could use it there.
+
+**Server admins.** An operator can make any device on the server a **server admin**, and
+take that away again, from the app. The two roles on a server are:
+
+| | Operator | Server admin |
+|---|---|---|
+| Make invites to the server, approve waiting devices | yes | yes |
+| See the devices on the server (IDs only), remove one | yes | yes, except an operator or another server admin |
+| Create channels | yes | yes |
+| Choose the ways in, set the server password | yes | no |
+| Say whether anyone may create channels | yes | no |
+| Make or unmake a server admin | yes | no |
+
+**Who may create channels.** By default only operators and server admins. An operator can
+switch on "anyone can create channels" instead. Whoever creates a channel owns it and is
+a member of it, so with the default an operator who wants a channel they are not in
+appoints a server admin to create it.
+
+These roles are the server's own bookkeeping. A phone has only the server's word for
+them, asks for that word each time it collects (`me` in `GET /v1/channels`), and uses it
+for nothing but which controls to show. Being told what it is when it registers is not
+relied on: that answer can be lost on the way.
+
+Being allowed onto a server grants nothing inside it, and running a server grants nothing
+inside a channel. Channels have their own gate, and their own owner and admins (§5).
 
 ### 3.1 Someone in the middle, or a fake server
 
@@ -154,32 +189,74 @@ As in Pocket Radio:
   place, nor make a request up. An invite stops counting once it has let in as many
   devices as it was made for, so a request that was answered cannot be played again.
   Whoever holds an invite can use it, so an invite is as private as the way it was sent.
-- Only the owner adds or removes members.
-- Lost owner phone = the channel can no longer change. Members can leave.
+- **Admins.** The owner can make members **admins** of the channel, and take that away.
+  The admins are listed, by device ID, in the channel record, which only the owner
+  signs: so nobody else can make one, the server included.
 
-Changed from Pocket Radio: instead of one signed pass per member, the owner signs the
-**whole member list** (the *roster*: device IDs and names, with a version that only goes
-up). Every change of membership is a new roster. Phones never accept an older one.
+  | | Owner | Admin | Member |
+  |---|---|---|---|
+  | Send and read | yes | yes | yes |
+  | Make invites, let people in | yes | yes | no |
+  | Remove a member | yes | yes, except the owner or an admin | no |
+  | Make or unmake an admin | yes | no | no |
+  | Rename, set the maximum message age | yes | no | no |
+  | Delete the channel | yes | no | no |
+
+- The owner and the admins add and remove members, by signing the roster (below). A
+  roster says who signed it. A phone believes one only if it is signed by the owner, or
+  by an admin named in the owner's channel record, and only if it lists the owner and
+  every admin. That last rule is what keeps an admin from signing out the owner or
+  another admin: the owner does it, by signing a record that no longer names them and a
+  roster without them, which the server puts in force together.
+- A phone is given the channel record and the roster in one answer, with the key the
+  roster was signed with, because each is checked against the other.
+- Each invite belongs to whoever made it: its secret is on their phone alone, so they
+  are the only one who can check a request made with it. The server shows a request to
+  join to the maker of the invite it came with, and to nobody else. When someone stops
+  being an admin their invites stop working, and anyone still asking with one is no
+  longer asking.
+- Lost owner phone = the channel's name, maximum message age and admins can no longer
+  change, and it cannot be deleted. Its admins can still let people in and remove them.
+  Members can leave. If the owner's *device* is removed from the server, the channel is
+  deleted with it, as before.
+- **What making someone an admin costs.** An admin decides who can read the channel
+  from then on, exactly as the owner does. Taking the role away is honoured by an honest
+  server at once. A dishonest server working with a former admin could go on showing an
+  old channel record that still names them, with rosters they sign, to a phone that has
+  not yet seen the newer record: that phone would then encrypt to whoever the former
+  admin lists, and could be shown a "removal" they signed. A phone that has seen the
+  newer record never accepts the older one. With a single owner this cannot arise.
+- With more than one person able to sign, two rosters could be signed under the same
+  version at the same moment. The server takes the first and refuses the second. A phone
+  refuses a roster (or record) that differs from the one it holds under the same
+  version, so a server cannot move one phone from one to the other. A server could still
+  show two phones two different lists, each properly signed.
+
+Changed from Pocket Radio: instead of one signed pass per member, the owner or an admin
+signs the **whole member list** (the *roster*: device IDs and names, who signed it, and a
+version that only goes up). Every change of membership is a new roster. Phones never
+accept an older one.
 - The server cannot add a member: it cannot sign a roster.
 - The server cannot keep a removed member either. With separate passes it could have gone
   on presenting a removed member's old, still validly signed pass.
 - A device ID is a hash of the device's signing key, so the roster also pins every
   member's key. Names are unique within a channel, whatever the capitals.
-- A member's name in a channel is part of the roster, so only the owner can change it. A
-  member who wants a new name sends the request as an ordinary sealed message of its own
-  kind; the owner's phone, on collecting it, signs a roster with the new name if it is
-  free. The server sees a message like any other.
+- A member's name in a channel is part of the roster. A member who wants a new name
+  sends the request as an ordinary sealed message of its own kind; the owner's phone, on
+  collecting it, signs a roster with the new name if it is free. The server sees a
+  message like any other.
 - **The server cannot get a member dropped.** A member who leaves signs a short record
   saying so (a *leave*: the channel, their device ID, and the roster version they held),
   with the same signing key their device ID is the hash of. The server stops delivering
-  to them at once, keeps the leave, and hands it to the others. The owner's phone checks
-  it and signs a roster without them the next time it is in touch. That is the only
-  thing that makes the owner's phone sign anyone out unasked.
+  to them at once, keeps the leave, and hands it to the others. The owner's phone, or an
+  admin's, checks it and signs a roster without them the next time it is in touch
+  (whichever looks first; an admin who leaves waits for the owner's). That is the only
+  thing that makes a phone sign anyone out unasked.
 - What the server merely *says* (that someone has left, or that their device no longer
   exists) is shown and is never signed for. Phones stop sending to such a member, which
   costs nothing: a server could withhold delivery anyway. The member stays in the roster
-  until the owner removes them by hand, and is back as they were if the server's story
-  changes. A phone from version 0.1.1 or earlier signs no leave, so its leaving is of
+  until the owner or an admin removes them by hand, and is back as they were if the
+  server's story changes. A phone from version 0.1.1 or earlier signs no leave, so its leaving is of
   this kind.
 - Each roster entry records the roster version that let that member in. A leave signed
   before then is ignored, so a server cannot keep the leave of someone who left and came
@@ -192,12 +269,14 @@ up). Every change of membership is a new roster. Phones never accept an older on
 - A device the operator removes signs nothing, so to a channel's owner it is "no longer
   on this server": theirs to remove from the roster, or not.
 - **The server cannot make a phone give up a channel.** A phone forgets a channel, and
-  destroys its keys for it, only on the owner's signature: a roster newer than the one
-  it holds that does not list it (the owner removed it), or a short record the owner
+  destroys its keys for it, only on a signature: a roster newer than the one it holds
+  that does not list it (the owner or an admin removed it), or a short record the owner
   signs when deleting the channel (a *closed*: the channel's ID). The server keeps the
   one or the other for each phone concerned and shows it with that phone's list of
-  channels. The phone checks it against the owner it already knows, then tells the
-  server it has seen it, and the server deletes its copy. Uncollected, a copy is
+  channels. With a roster come the key it was signed with and the owner's channel
+  record, which must be no older than the one the phone holds and is what says whether
+  that signer is an admin. The phone checks it all against the owner it already knows,
+  then tells the server it has seen it, and the server deletes its copy. Uncollected, a copy is
   deleted after 30 days. When a channel is deleted, any roster kept this way for it is
   replaced by the closed record, so no member list outlives its channel.
 - A channel the server simply stops showing a phone, with no such proof, is kept on that
@@ -209,7 +288,7 @@ up). Every change of membership is a new roster. Phones never accept an older on
 - An owner taking a server off their phone signs a closed record for each channel they
   own, for the same reason a member signs leaves.
 - **A check that fails costs only what it is about.** If a channel's record or roster
-  fails (not signed by the owner, or older than one the phone has seen), the phone
+  fails (not signed by the owner or an admin, or older than one the phone has seen), the phone
   leaves that channel as it last verified it, goes on using it so, notes why for the
   person holding it, and looks again at each collection. Its other channels are brought
   up to date and its queue is collected as usual. If one member's messaging keys fail
@@ -359,8 +438,9 @@ same rules.
 |---|---|
 | Refuse service; drop or delay messages | Read any message (never holds a key) |
 | See which device IDs are in which channel, and when they send | Forge a message from a member (signatures) |
-| See message sizes (padded) and connection addresses | Add a member other phones accept, or keep a removed one (owner-signed roster) |
-| Say that a member has left, or that a phone is no longer in a channel | Get the owner's phone to drop that member, or that phone to destroy its keys (both need a signature the server cannot make) |
+| See message sizes (padded) and connection addresses | Add a member other phones accept, or keep a removed one (the roster is signed by the owner or an admin) |
+| Say that a member has left, or that a phone is no longer in a channel | Get anyone's phone to drop that member, or that phone to destroy its keys (both need a signature the server cannot make) |
+| Say who its operators and server admins are, and who may create channels | Make anyone the owner or an admin of a channel (the owner signs both) |
 | Keep sealed copies it claims to have wiped | Open them later, even with a seized phone (forward secrecy) |
 
 Logging follows Pocket Radio's rule: nothing that identifies a user or device is logged
@@ -419,8 +499,8 @@ cannot be reached the app waits longer between tries, up to a minute.
 `crates/core` (shared formats) and `crates/server` (`deaddropd`), in Rust. See
 `crates/server/README.md` for the API.
 
-Built and tested: the four ways in and the operator (§3), sign-in by signed challenge,
-channel records, invites, join requests and rosters (§5), messaging keys, prekeys and the
+Built and tested: the four ways in, operators and server admins (§3), sign-in by signed
+challenge, channel records, channel admins, invites, join requests and rosters (§5), messaging keys, prekeys and the
 message encryption (§6, `crates/crypto`), the delivery queue with both ways out (§7), live
 delivery over a WebSocket, TLS 1.3 with the server fingerprint (§2, `crates/tls`), and
 logging that holds no identifiers except for wrong server passwords. End-to-end tests run whole clients through the server, including a server

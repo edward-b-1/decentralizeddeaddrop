@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use deaddrop_client::{Account, ClientError, Event, Link, ServerAddress, Wake, WayIn, WaysIn, Why};
 use deaddrop_core::encoding::random_id;
-use deaddrop_core::records::{Closed, Leave};
+use deaddrop_core::records::{Closed, Leave, Roster};
 use deaddrop_core::soft::SoftDevice;
 use deaddropd::{AppState, Store, tls};
 
@@ -24,7 +24,16 @@ impl Drop for TestServer {
 }
 
 impl TestServer {
+    /// A server on which anyone may create channels, as most of these tests want.
     fn start() -> TestServer {
+        let server = TestServer::installed();
+        let settings = r#"{"open":false,"tokens":true,"approval":false,"anyone_creates":true}"#;
+        server.tamper(format!("INSERT INTO meta (key, value) VALUES ('settings', '{settings}')"));
+        server
+    }
+
+    /// A server as it is when first started: only the people who run it create channels.
+    fn installed() -> TestServer {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (state, operator_token) = runtime.block_on(AppState::open(Store::in_memory().unwrap())).unwrap();
         let files = std::env::temp_dir().join(format!("deaddrop-client-test-{}", random_id()));
@@ -48,6 +57,14 @@ impl TestServer {
     fn tamper(&self, sql: String) {
         let work = self.state.store.run(move |db| Ok(db.execute_batch(&sql)?));
         self.runtime.block_on(work).unwrap();
+    }
+
+    /// A link holding a new operator token, as `deaddropd operator-token` prints on the
+    /// machine the server runs on.
+    fn operator_link(&self) -> Link {
+        let work = self.state.store.run(|db| Ok(deaddropd::state::new_operator_token(db)?));
+        let token = self.runtime.block_on(work).unwrap();
+        Link { server: self.address.clone(), server_token: Some(token), channel: None }
     }
 
     /// How many rows a table on the server holds.
@@ -293,7 +310,7 @@ fn a_device_waits_when_the_operator_approves_each_one() {
     let server = TestServer::start();
     let mut anna = Person::operator(&server);
     let ways = anna.account.ways_in(&anna.keys).unwrap();
-    assert_eq!(ways, WaysIn { open: false, tokens: true, approval: false, password: false });
+    assert_eq!(ways, WaysIn { open: false, tokens: true, approval: false, password: false, anyone_creates: true });
     anna.account.set_ways_in(&anna.keys, &WaysIn { approval: true, ..ways }).unwrap();
 
     let mut ben = Person::invited_by(&mut anna);
@@ -784,14 +801,16 @@ fn a_server_that_only_says_a_phone_is_out_of_a_channel_does_not_cost_it_its_keys
     // It tries harder: Anna's own list from before Ben was let in; then a deletion Cara
     // signed, passed off under Cara's key and under Anna's.
     server.tamper(format!(
-        "INSERT INTO removals SELECT id, '{ben_id}', X'{annas_key}', 0, roster, roster_sig, 99999999999 FROM early"
+        "INSERT INTO removals (channel, device, owner_key, closed, record, signature, expires)
+         SELECT id, '{ben_id}', X'{annas_key}', 0, roster, roster_sig, 99999999999 FROM early"
     ));
     ben.sync();
     assert!(ben.account.channel(&id).is_some(), "a list older than the one Ben is in proves nothing");
     let forged = cara.keys.seal(&Closed { v: 1, channel: id.clone(), issued: 0 });
     for key in [&caras_key, &annas_key] {
         server.tamper(format!(
-            "INSERT OR REPLACE INTO removals VALUES ('{id}', '{ben_id}', X'{key}', 1, '{}', '{}', 99999999999)",
+            "INSERT OR REPLACE INTO removals (channel, device, owner_key, closed, record, signature, expires)
+             VALUES ('{id}', '{ben_id}', X'{key}', 1, '{}', '{}', 99999999999)",
             forged.record, forged.signature
         ));
         ben.sync();
@@ -857,7 +876,7 @@ fn only_a_device_holding_the_invite_is_let_in_and_under_the_name_it_asked_for() 
     assert!(matches!(refused, Err(ClientError::Refused { status: 404, .. })), "{refused:?}");
 
     // It makes a request up for Eve, and it gives Ben's request another name.
-    server.tamper(format!("INSERT INTO join_requests VALUES ('{id}', '{eve_id}', 'Ben', 'bm90IGEgc3RhbXA=')"));
+    server.tamper(format!("INSERT INTO join_requests (channel, device, name, stamp) VALUES ('{id}', '{eve_id}', 'Ben', 'bm90IGEgc3RhbXA=')"));
     assert!(nobody(&mut anna));
     server.tamper("INSERT INTO join_requests SELECT * FROM asked; UPDATE join_requests SET name = 'Bob'".into());
     assert!(nobody(&mut anna), "the stamp is for the name Ben asked for");
@@ -901,7 +920,9 @@ fn an_invite_made_for_two_lets_two_in_and_no_more() {
     // made to), Anna's phone would not: the invite has let in the two it was made for.
     let refused = dan.account.ask_to_join(&dan.keys, &link, "Dan");
     assert!(matches!(refused, Err(ClientError::Refused { status: 403, .. })), "{refused:?}");
-    server.tamper("INSERT INTO tokens SELECT hash, scope, 1, expires FROM spent".into());
+    server.tamper(
+        "INSERT INTO tokens (hash, scope, uses_left, expires) SELECT hash, scope, 1, expires FROM spent".into(),
+    );
     dan.account.ask_to_join(&dan.keys, &link, "Dan").unwrap();
     assert!(anna.account.join_requests(&anna.keys, &id).unwrap().is_empty());
     assert_eq!(server.rows("join_requests"), 0);
@@ -1137,7 +1158,10 @@ fn a_channel_that_does_not_check_out_is_left_as_it_was_and_the_rest_carry_on() {
     assert_eq!(Person::texts(&events), ["Anna: elsewhere", "Anna: two"]);
     assert!(events.contains(&Event::ChannelsChanged));
     let trouble = ben.account.channel(&family).unwrap().trouble.clone();
-    assert_eq!(trouble.as_deref(), Some("the member list is not signed by the channel's owner"));
+    assert_eq!(
+        trouble.as_deref(),
+        Some("the member list is not signed by the channel's owner or one of its admins, or leaves one of them out")
+    );
     assert_eq!(ben.account.channel(&other).unwrap().trouble, None);
     assert_eq!(ben.account.channel(&family).unwrap().members.len(), 2, "as it was last verified");
     assert!(!ben.sync().contains(&Event::ChannelsChanged), "the same trouble is not news twice");
@@ -1168,11 +1192,347 @@ fn a_channel_that_does_not_check_out_on_being_let_in_is_not_taken_up() {
     assert_eq!(Person::texts(&ben.sync()), ["Anna: elsewhere"], "his other channel carries on");
     assert!(ben.account.channel(&family).is_none());
     assert_eq!(ben.account.asked().collect::<Vec<_>>(), [family.as_str()], "still waiting to be taken up");
-    assert_eq!(ben.account.asked_trouble(&family), Some("the member list is not signed by the channel's owner"));
+    assert_eq!(
+        ben.account.asked_trouble(&family),
+        Some("the member list is not signed by the channel's owner or one of its admins, or leaves one of them out")
+    );
 
     // Once it shows the real one, he is in.
     server.tamper("UPDATE channels SET roster_sig = (SELECT roster_sig FROM kept WHERE kept.id = channels.id)".into());
     ben.sync();
     assert!(ben.account.channel(&family).is_some());
     assert_eq!(ben.account.asked().count(), 0);
+}
+
+fn hex(bytes: Vec<u8>) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn only_the_people_who_run_a_server_create_channels_until_it_says_anyone_may() {
+    let server = TestServer::installed();
+    let mut anna = Person::operator(&server);
+    assert!(anna.account.operator() && anna.account.may_create(), "known from the moment of joining");
+    let mut ben = Person::invited_by(&mut anna);
+    let mut cara = Person::invited_by(&mut anna);
+    ben.sync();
+    assert!(!ben.account.may_create() && !ben.account.server_admin());
+    let refused = ben.account.create_channel(&ben.keys, "Mine", "Ben", 3600);
+    assert!(matches!(refused, Err(ClientError::Refused { status: 403, .. })), "{refused:?}");
+    anna.account.create_channel(&anna.keys, "Family", "Anna", 3600).unwrap();
+
+    // Anna makes Ben a server admin. His phone hears of it the next time it collects.
+    let ben_id = ben.account.device().to_owned();
+    assert!(matches!(ben.account.set_server_admin(&ben.keys, &ben_id, true), Err(ClientError::Refused { .. })));
+    anna.account.set_server_admin(&anna.keys, &ben_id, true).unwrap();
+    assert!(ben.sync().contains(&Event::ChannelsChanged));
+    assert!(ben.account.server_admin() && ben.account.may_create() && !ben.account.operator());
+    ben.restart();
+    assert!(ben.account.server_admin() && ben.account.may_create(), "and it is remembered");
+    ben.account.create_channel(&ben.keys, "Mine", "Ben", 3600).unwrap();
+    assert!(anna.account.channels().all(|channel| channel.name != "Mine"), "which Anna is not in");
+
+    // A server admin lets people onto the server and sees who is on it, and no more.
+    let mut dan = Person::invited_by(&mut ben);
+    let devices = ben.account.devices(&ben.keys).unwrap();
+    assert_eq!(devices.len(), 4);
+    assert!(devices.iter().any(|device| device.device == ben_id && device.admin && !device.operator));
+    assert!(matches!(ben.account.ways_in(&ben.keys), Err(ClientError::Refused { status: 403, .. })));
+    assert!(matches!(ben.account.set_anyone_creates(&ben.keys, true), Err(ClientError::Refused { status: 403, .. })));
+    let annas = anna.account.device().to_owned();
+    assert!(matches!(ben.account.remove_device(&ben.keys, &annas), Err(ClientError::Refused { status: 403, .. })));
+
+    // Or Anna says anyone may create channels.
+    cara.sync();
+    assert!(!cara.account.may_create());
+    anna.account.set_anyone_creates(&anna.keys, true).unwrap();
+    assert!(anna.account.ways_in(&anna.keys).unwrap().anyone_creates);
+    assert!(cara.sync().contains(&Event::ChannelsChanged));
+    assert!(cara.account.may_create() && !cara.account.server_admin());
+    cara.account.create_channel(&cara.keys, "Hers", "Cara", 3600).unwrap();
+    dan.sync();
+    assert!(dan.account.may_create());
+}
+
+#[test]
+fn a_device_that_registers_again_is_told_what_it_already_is() {
+    let server = TestServer::installed();
+    let keys = SoftDevice::new();
+    let way_in = WayIn { token: Some(server.operator_token.clone()), password: None };
+    let first = Account::join(&server.address, &way_in, &keys).unwrap();
+    assert!(first.operator());
+
+    // The answer to its registration was lost, say, and it registers again with the
+    // same keys and a token that is now spent. The server answers for the device it
+    // has, and the phone finds out what that device is by asking, signed in.
+    let again = Account::join(&server.address, &way_in, &keys).unwrap();
+    assert!(again.operator() && again.may_create() && again.approved());
+    assert_eq!(server.rows("devices"), 1);
+}
+
+#[test]
+fn an_admin_lets_people_in_and_takes_them_out_and_everyone_follows() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let mut cara = Person::invited_by(&mut anna);
+    let mut dan = Person::invited_by(&mut anna);
+    let id = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben"), (&mut cara, "Cara")]);
+    let ids = |person: &Person| person.account.device().to_owned();
+    let (anna_id, ben_id, cara_id, dan_id) = (ids(&anna), ids(&ben), ids(&cara), ids(&dan));
+
+    // Until Anna says so, Ben is a member like any other.
+    assert_eq!(ben.account.invite_to_channel(&ben.keys, &id, 1, 3600).err(), Some(ClientError::NotManager));
+    assert_eq!(ben.account.remove(&ben.keys, &id, &cara_id), Err(ClientError::NotManager));
+    // Only a member can be made an admin, and only by the owner.
+    assert!(matches!(anna.account.set_admin(&anna.keys, &id, &dan_id, true), Err(ClientError::Invalid(_))));
+    assert_eq!(ben.account.set_admin(&ben.keys, &id, &ben_id, true), Err(ClientError::NotOwner));
+    anna.account.set_admin(&anna.keys, &id, &ben_id, true).unwrap();
+    assert!(ben.sync().contains(&Event::ChannelsChanged));
+    cara.sync();
+    for person in [&anna, &ben, &cara] {
+        assert_eq!(person.account.channel(&id).unwrap().admins, [ben_id.as_str()]);
+    }
+
+    // Ben invites Dan. The invite still names Anna, whose channel it is. The request is
+    // Ben's to answer: only his phone holds the invite's secret. Anna's phone is not
+    // shown it, and so does not decline it as something it cannot check.
+    let link = ben.account.invite_to_channel(&ben.keys, &id, 1, 3600).unwrap();
+    assert_eq!(link.channel.as_ref().unwrap().owner, anna_id);
+    dan.account.ask_to_join(&dan.keys, &link, "Dan").unwrap();
+    assert!(anna.account.join_requests(&anna.keys, &id).unwrap().is_empty());
+    assert_eq!(server.rows("join_requests"), 1);
+    let requests = ben.account.join_requests(&ben.keys, &id).unwrap();
+    assert_eq!((requests.len(), requests[0].name.as_str()), (1, "Dan"));
+    ben.account.admit(&ben.keys, &id, &dan_id).unwrap();
+    for person in [&mut anna, &mut cara, &mut dan] {
+        person.sync();
+        assert_eq!(person.account.channel(&id).unwrap().members.len(), 4, "a list Ben signed is believed");
+    }
+    assert_eq!(dan.send(&id, "hello all"), Ok(true));
+    for person in [&mut anna, &mut ben, &mut cara] {
+        assert_eq!(Person::texts(&person.sync()), ["Dan: hello all"]);
+    }
+
+    // Ben takes Cara out. Her phone gives the channel up on Ben's signature, because
+    // Anna's signature says his counts.
+    ben.account.remove(&ben.keys, &id, &cara_id).unwrap();
+    assert!(cara.sync().contains(&Event::ChannelsChanged));
+    assert!(cara.account.channel(&id).is_none());
+    anna.sync();
+    dan.sync();
+    assert_eq!(anna.send(&id, "without Cara"), Ok(true));
+    assert_eq!(Person::texts(&ben.sync()), ["Anna: without Cara"]);
+    assert_eq!(Person::texts(&dan.sync()), ["Anna: without Cara"]);
+    assert!(Person::texts(&cara.sync()).is_empty());
+
+    // What stays Anna's alone.
+    assert!(matches!(ben.account.remove(&ben.keys, &id, &anna_id), Err(ClientError::Invalid(_))));
+    assert_eq!(ben.account.set_admin(&ben.keys, &id, &dan_id, true), Err(ClientError::NotOwner));
+    assert_eq!(ben.account.rename_channel(&ben.keys, &id, "Mine"), Err(ClientError::NotOwner));
+    assert_eq!(ben.account.set_max_age(&ben.keys, &id, 60), Err(ClientError::NotOwner));
+    assert_eq!(ben.account.delete_channel(&ben.keys, &id), Err(ClientError::NotOwner));
+    // An admin cannot take another admin out either: that is Anna's, and she does both at once.
+    anna.account.set_admin(&anna.keys, &id, &dan_id, true).unwrap();
+    ben.sync();
+    assert_eq!(ben.account.remove(&ben.keys, &id, &dan_id), Err(ClientError::NotOwner));
+    anna.account.remove(&anna.keys, &id, &dan_id).unwrap();
+    let held = anna.account.channel(&id).unwrap();
+    assert_eq!((held.admins.as_slice(), held.members.len()), ([ben_id].as_slice(), 2));
+    assert!(dan.sync().contains(&Event::ChannelsChanged));
+    assert!(dan.account.channel(&id).is_none());
+}
+
+#[test]
+fn a_former_admins_signature_counts_for_nothing_once_the_owner_has_taken_it_away() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let mut cara = Person::invited_by(&mut anna);
+    let mut dan = Person::invited_by(&mut anna);
+    let id = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben"), (&mut cara, "Cara")]);
+    let (ben_id, cara_id) = (ben.account.device().to_owned(), cara.account.device().to_owned());
+    anna.account.set_admin(&anna.keys, &id, &ben_id, true).unwrap();
+    ben.sync();
+    // The list in force is one Ben signed, and Anna's details of the channel name him.
+    admit(&mut ben, &id, &mut dan, "Dan");
+    for person in [&mut anna, &mut cara, &mut dan] {
+        person.sync();
+    }
+    server.tamper("CREATE TABLE early AS SELECT id, record, signature FROM channels".into());
+
+    // Anna takes it away. A list of her own goes with it, so nothing Ben signed stands.
+    anna.account.set_admin(&anna.keys, &id, &ben_id, false).unwrap();
+    for person in [&mut ben, &mut cara, &mut dan] {
+        assert!(person.sync().contains(&Event::ChannelsChanged));
+        let held = person.account.channel(&id).unwrap();
+        assert!(held.admins.is_empty() && held.members.len() == 4 && held.trouble.is_none());
+    }
+    assert_eq!(ben.account.remove(&ben.keys, &id, &cara_id), Err(ClientError::NotManager));
+    assert_eq!(ben.account.invite_to_channel(&ben.keys, &id, 1, 3600).err(), Some(ClientError::NotManager));
+
+    // The server, with Ben's help, offers Dan a newer list that Ben signed, without Cara.
+    let held = dan.account.channel(&id).unwrap().clone();
+    let forged = Roster {
+        v: 1,
+        channel: id.clone(),
+        version: held.roster_version + 1,
+        members: held.members.iter().filter(|member| member.device != cara_id).cloned().collect(),
+        issued: 0,
+        by: ben_id.clone(),
+    };
+    let signed = ben.keys.seal(&forged);
+    let (annas_key, bens_key) = (hex(anna.keys.signing_key_der()), hex(ben.keys.signing_key_der()));
+    server.tamper(
+        "CREATE TABLE honest AS SELECT id, roster, roster_sig, roster_version, roster_key FROM channels".into(),
+    );
+    server.tamper(format!(
+        "UPDATE channels SET roster = '{}', roster_sig = '{}', roster_version = {}, roster_key = X'{bens_key}'
+         WHERE id = '{id}'",
+        signed.record, signed.signature, forged.version
+    ));
+    dan.sync();
+    let seen = dan.account.channel(&id).unwrap();
+    assert_eq!(seen.members.len(), 4, "Dan's phone goes on with the list it last believed");
+    assert!(seen.trouble.is_some());
+
+    // And it tells Cara she is out, showing that list with Anna's older details of the
+    // channel, from when they still named Ben. Cara has seen newer ones.
+    server.tamper(format!(
+        "UPDATE channels SET (roster, roster_sig, roster_version, roster_key) =
+            (SELECT roster, roster_sig, roster_version, roster_key FROM honest);
+         DELETE FROM members WHERE device = '{cara_id}';
+         INSERT INTO removals
+            (channel, device, owner_key, closed, record, signature, expires, signer_key, channel_record, channel_sig)
+         SELECT id, '{cara_id}', X'{annas_key}', 0, '{}', '{}', 99999999999, X'{bens_key}', record, signature FROM early",
+        signed.record, signed.signature
+    ));
+    cara.sync();
+    let kept = cara.account.channel(&id).expect("Cara's phone keeps the channel and its keys");
+    assert!(kept.unlisted);
+}
+
+#[test]
+fn a_server_cannot_swap_one_signed_list_for_another_under_the_same_version() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let mut cara = Person::invited_by(&mut anna);
+    let id = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben"), (&mut cara, "Cara")]);
+    let cara_id = cara.account.device().to_owned();
+
+    // A second list under the version already in force, properly signed: what there
+    // could be if two people who may sign had signed at the same moment.
+    let held = ben.account.channel(&id).unwrap().clone();
+    let other = Roster {
+        v: 1,
+        channel: id.clone(),
+        version: held.roster_version,
+        members: held.members.iter().filter(|member| member.device != cara_id).cloned().collect(),
+        issued: 0,
+        by: anna.account.device().to_owned(),
+    };
+    let signed = anna.keys.seal(&other);
+    server.tamper(format!(
+        "UPDATE channels SET roster = '{}', roster_sig = '{}' WHERE id = '{id}'",
+        signed.record, signed.signature
+    ));
+    ben.sync();
+    let seen = ben.account.channel(&id).unwrap();
+    assert_eq!(seen.members.len(), 3);
+    assert_eq!(seen.trouble.as_deref(), Some("the server offered something different under a version already seen"));
+}
+
+#[test]
+fn someone_who_leaves_is_signed_out_by_an_admin_and_an_admin_who_leaves_by_the_owner() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let mut cara = Person::invited_by(&mut anna);
+    let mut dan = Person::invited_by(&mut anna);
+    let id = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben"), (&mut cara, "Cara"), (&mut dan, "Dan")]);
+    let (ben_id, dan_id) = (ben.account.device().to_owned(), dan.account.device().to_owned());
+    anna.account.set_admin(&anna.keys, &id, &ben_id, true).unwrap();
+    anna.account.set_admin(&anna.keys, &id, &dan_id, true).unwrap();
+    for person in [&mut ben, &mut cara, &mut dan] {
+        person.sync();
+    }
+
+    // Cara leaves. Ben's phone is the first to look: it checks her signed word and signs
+    // a list without her. Anna's then has nothing left to do.
+    cara.account.leave(&cara.keys, &id).unwrap();
+    ben.sync();
+    assert_eq!(ben.account.channel(&id).unwrap().members.len(), 3);
+    assert_eq!(server.rows("leaves"), 0);
+    anna.sync();
+    assert_eq!(anna.account.channel(&id).unwrap().members.len(), 3);
+
+    // Dan, an admin, leaves. Ben's phone knows it but cannot sign an admin out. Anna's
+    // can, and says in the same step that Dan is an admin no longer.
+    dan.account.leave(&dan.keys, &id).unwrap();
+    ben.sync();
+    let held = ben.account.channel(&id).unwrap();
+    assert_eq!((held.members.len(), held.confirmed.as_slice()), (3, [dan_id.clone()].as_slice()));
+    assert!(held.trouble.is_none());
+    anna.sync();
+    let held = anna.account.channel(&id).unwrap();
+    assert_eq!((held.members.len(), held.admins.as_slice()), (2, [ben_id.clone()].as_slice()));
+    ben.sync();
+    assert_eq!(ben.account.channel(&id).unwrap().members.len(), 2);
+    assert_eq!(anna.send(&id, "the two of us"), Ok(true));
+    assert_eq!(Person::texts(&ben.sync()), ["Anna: the two of us"]);
+}
+
+#[test]
+fn a_phone_already_on_a_server_comes_to_run_it_with_a_token_from_the_machine() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let family = channel(&mut ben, "Ben", &mut [(&mut anna, "Anna")]);
+    let ben_id = ben.account.device().to_owned();
+
+    // An invite to the server does not do it, and is still good afterwards.
+    let invite = anna.account.invite_to_server(&anna.keys, 1, 3600).unwrap();
+    let refused = ben.account.become_operator(&ben.keys, &invite);
+    assert!(matches!(refused, Err(ClientError::Refused { status: 403, .. })), "{refused:?}");
+    assert!(!ben.account.operator());
+
+    // Someone at the machine makes a new operator token. One for another server is not
+    // shown to this one, which could use it there.
+    let elsewhere = TestServer::start();
+    assert_eq!(ben.account.become_operator(&ben.keys, &elsewhere.operator_link()), Err(ClientError::WrongServer));
+    let link = server.operator_link();
+    ben.account.become_operator(&ben.keys, &link).unwrap();
+    assert!(ben.account.operator() && ben.account.may_create());
+    ben.stored = ben.account.to_bytes();
+    ben.restart();
+    assert!(ben.account.operator(), "and it is remembered");
+    assert!(ben.account.ways_in(&ben.keys).is_ok());
+    let devices = anna.account.devices(&anna.keys).unwrap();
+    assert!(devices.iter().any(|device| device.device == ben_id && device.operator));
+
+    // He is the device he was, with the channel he owns and the keys to it.
+    assert_eq!(ben.account.device(), ben_id);
+    assert_eq!(ben.send(&family, "still here"), Ok(true));
+    assert_eq!(Person::texts(&anna.sync()), ["Ben: still here"]);
+
+    // The token worked once, and the invite still lets someone in.
+    let mut cara = Person::from_link(&invite.to_string());
+    let refused = cara.account.become_operator(&cara.keys, &link);
+    assert!(matches!(refused, Err(ClientError::Refused { status: 403, .. })), "{refused:?}");
+}
+
+#[test]
+fn an_operator_token_lets_a_waiting_phone_in_to_run_the_server() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let ways = anna.account.ways_in(&anna.keys).unwrap();
+    anna.account.set_ways_in(&anna.keys, &WaysIn { approval: true, ..ways }).unwrap();
+    let mut ben = Person::invited_by(&mut anna);
+    assert_eq!(ben.try_sync(), Err(ClientError::AwaitingApproval));
+
+    ben.account.become_operator(&ben.keys, &server.operator_link()).unwrap();
+    assert!(ben.account.operator() && ben.account.approved());
+    assert!(ben.try_sync().is_ok());
+    assert!(ben.account.waiting_devices(&ben.keys).unwrap().is_empty());
 }

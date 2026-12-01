@@ -21,20 +21,24 @@ USAGE:
 
     join LINK [--password PASSWORD]      Register on the server a link points to
     status                               This device, its server and its channels
-    server-invite                        Make a link that lets a device onto the server (operator)
+    become-operator LINK                 Run the server this device is on, with an operator link made on its machine
+    server-invite                        Make a link that lets a device onto the server (operator, server admin)
     server-password [PASSWORD]           Set the server password, or remove it (operator)
+    server-admin DEVICE on|off           Make a device a server admin, or take that away (operator)
+    anyone-creates on|off                Whether anyone may create channels, or only those who run the server (operator)
     new-channel NAME --as MY-NAME [--max-age SECONDS]
-    invite CHANNEL                       Make a link that lets someone ask to join
+    invite CHANNEL                       Make a link that lets someone ask to join (owner, admin)
     ask LINK --as MY-NAME                Ask to join the channel a link invites to
-    requests CHANNEL                     Who is asking to join (owner)
-    admit CHANNEL DEVICE                 Let a device in (owner)
-    remove CHANNEL DEVICE                Remove a member (owner)
+    requests CHANNEL                     Who is asking to join with an invite you made (owner, admin)
+    admit CHANNEL DEVICE                 Let a device in (owner, admin)
+    remove CHANNEL DEVICE                Remove a member (owner, admin)
+    admin CHANNEL DEVICE on|off          Make a member an admin of a channel, or take that away (owner)
     leave CHANNEL
     rename CHANNEL NEW-NAME              Rename a channel (owner)
     name CHANNEL MY-NEW-NAME             Change this device's name in a channel
     safety-number DEVICE                 The number to compare with that device's holder
-    devices                              Every device on the server (operator)
-    remove-device DEVICE                 Remove a device from the server (operator)
+    devices                              Every device on the server (operator, server admin)
+    remove-device DEVICE                 Remove a device from the server (operator, server admin)
     leave-server                         Delete this device from the server, with the channels it owns
     send CHANNEL TEXT...
     receive                              Collect and print what is waiting
@@ -170,17 +174,36 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> 
     Ok(Some(args.remove(at)))
 }
 
+fn on_or_off(word: &str) -> Result<bool, String> {
+    match word {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(fail("say on or off")),
+    }
+}
+
 fn status(account: &Account) {
     println!("Device {} on {}", account.device(), account.address().authority());
     println!("Server fingerprint {}", deaddrop_tls::display(&account.address().fingerprint));
     if account.operator() {
         println!("This device runs the server.");
+    } else if account.server_admin() {
+        println!("This device is a server admin: it helps run the server.");
+    }
+    if !account.may_create() && account.approved() {
+        println!("Only the people who run this server create channels on it.");
     }
     if !account.approved() {
         println!("Waiting for the operator to approve this device.");
     }
     for channel in account.channels() {
-        let role = if channel.owner == account.device() { ", owned by this device" } else { "" };
+        let role = if channel.owner == account.device() {
+            ", owned by this device"
+        } else if channel.manages(account.device()) {
+            ", this device is an admin"
+        } else {
+            ""
+        };
         println!("\n{} ({}{role})", channel.name, channel.id);
         if channel.unlisted {
             println!("  The server no longer shows this device the channel, with nothing from its owner to say why.");
@@ -203,17 +226,24 @@ fn status(account: &Account) {
             } else {
                 ""
             };
-            println!("  {} {}{gone}", member.device, member.name);
+            let role = if member.device == channel.owner {
+                " [owner]"
+            } else if channel.admins.contains(&member.device) {
+                " [admin]"
+            } else {
+                ""
+            };
+            println!("  {} {}{role}{gone}", member.device, member.name);
         }
     }
     for channel in account.asked() {
         match account.asked_trouble(channel) {
             Some(trouble) => {
                 println!(
-                    "\nAsked to join {channel}. Its owner let this device in, but it did not check out: {trouble}."
+                    "\nAsked to join {channel}. This device was let in, but the channel did not check out: {trouble}."
                 )
             }
-            None => println!("\nAsked to join {channel}; waiting for its owner."),
+            None => println!("\nAsked to join {channel}; waiting to be let in."),
         }
     }
     if account.unsent() > 0 {
@@ -268,6 +298,30 @@ fn run() -> Result<(), String> {
                 if password.is_some() { "The server password is set." } else { "The server has no password now." }
             );
         }
+        "become-operator" => {
+            let link = Link::parse(&next("a link")?).ok_or(fail(ClientError::BadLink))?;
+            let done = state.account.become_operator(&keys, &link);
+            // Stored whatever happened: the token may be spent even if the rest failed.
+            state.save()?;
+            done.map_err(fail)?;
+            println!("This device runs the server.");
+            return Ok(());
+        }
+        "server-admin" => {
+            let device = next("a device ID")?;
+            let on = on_or_off(&next("on or off")?)?;
+            state.account.set_server_admin(&keys, &device, on).map_err(fail)?;
+        }
+        "anyone-creates" => {
+            let on = on_or_off(&next("on or off")?)?;
+            state.account.set_anyone_creates(&keys, on).map_err(fail)?;
+        }
+        "admin" => {
+            let channel = state.channel(&next("a channel")?)?;
+            let device = next("a device ID")?;
+            let on = on_or_off(&next("on or off")?)?;
+            state.account.set_admin(&keys, &channel, &device, on).map_err(fail)?;
+        }
         "new-channel" => {
             let name = next("a name")?;
             let max_age = match max_age {
@@ -284,7 +338,7 @@ fn run() -> Result<(), String> {
         "ask" => {
             let link = Link::parse(&next("a link")?).ok_or(fail(ClientError::BadLink))?;
             state.account.ask_to_join(&keys, &link, &my_name?).map_err(fail)?;
-            println!("Asked. The channel appears once its owner lets you in.");
+            println!("Asked. The channel appears once whoever made the invite lets you in.");
         }
         "requests" => {
             let channel = state.channel(&next("a channel")?)?;
@@ -325,7 +379,11 @@ fn run() -> Result<(), String> {
         "safety-number" => println!("{}", state.account.safety_number(&next("a device ID")?)),
         "devices" => {
             for device in state.account.devices(&keys).map_err(fail)? {
-                let notes = [(device.operator, " (runs the server)"), (device.waiting, " (waiting for approval)")];
+                let notes = [
+                    (device.operator, " (runs the server)"),
+                    (device.admin, " (server admin)"),
+                    (device.waiting, " (waiting for approval)"),
+                ];
                 let notes: String = notes.iter().filter(|(shown, _)| *shown).map(|(_, note)| *note).collect();
                 println!("{}{notes}", device.device);
             }

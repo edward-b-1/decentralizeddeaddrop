@@ -59,8 +59,20 @@ What you need to decide first:
    docker compose exec deaddropd /deaddropd operator-token --db /data/deaddrop.db --public <address>:7443
    ```
 
+   The same command is how a **second phone** comes to run the server, or how another
+   takes over when the operator's phone is lost. A phone that is not on the server yet
+   joins with the new code. A phone that is already on it scans the same code (Servers,
+   Add a server, Scan a QR code) and is offered "Run this server": it stays the device
+   it was, with its channels. Each code works once, for one phone.
+
 6. **Let people in.** From the operator's phone: Servers, your server, Invite a device.
    Each invite lets one new phone on, once.
+
+7. **Decide who creates channels.** To begin with only you can. Under Servers, your
+   server, you can switch on "Anyone can create channels", or make particular people
+   **server admins** (Devices on this server, tap a device). A server admin can create
+   channels, invite and approve devices, and remove them. Whoever creates a channel owns
+   it and is in it, so appoint a server admin when you want a channel you are not part of.
 
 ## Without Docker
 

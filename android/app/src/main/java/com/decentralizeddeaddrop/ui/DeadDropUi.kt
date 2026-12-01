@@ -139,7 +139,7 @@ fun DeadDropUi(openedLink: String?, onLinkHandled: () -> Unit, openedChannel: St
                 is Screen.Safety -> channel(screen.key).orBack(back) { SafetyScreen(it, screen.device, back) }
                 is Screen.JoinRequests -> channel(screen.key).orBack(back) { JoinRequestsScreen(it, back) }
                 is Screen.MaxAge -> channel(screen.key).orBack(back) { MaxAgeScreen(it, back) }
-                Screen.NewChannel -> NewChannelScreen(servers, back) { key ->
+                Screen.NewChannel -> NewChannelScreen(servers.filter { it.mayCreate }, back) { key ->
                     back()
                     go(Screen.Conversation(key))
                 }
@@ -266,10 +266,10 @@ private fun ChannelsTab(servers: List<ServerUi>, go: (Screen) -> Unit) {
                     Column(Modifier.fillMaxWidth().padding(vertical = 11.dp)) {
                         Text("A channel you asked to join", fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         if (asked.trouble == null) {
-                            Text("Waiting for the owner to let you in", fontSize = 13.5.sp, fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Waiting to be let in", fontSize = 13.5.sp, fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         } else {
                             Text(
-                                "The owner let you in, but what the server shows of the channel does not pass this phone's checks (${asked.trouble}). It is looked at again each time this phone collects.",
+                                "You were let in, but what the server shows of the channel does not pass this phone's checks (${asked.trouble}). It is looked at again each time this phone collects.",
                                 fontSize = 13.5.sp,
                                 color = MaterialTheme.colorScheme.error,
                             )
@@ -282,8 +282,13 @@ private fun ChannelsTab(servers: List<ServerUi>, go: (Screen) -> Unit) {
         }
         if (servers.isNotEmpty()) {
             Footer {
-                Secondary("Join by invite", Modifier.weight(1f)) { go(Screen.JoinChannel("")) }
-                Primary("New channel", Modifier.weight(1f)) { go(Screen.NewChannel) }
+                // Creating channels is for the people who run a server, unless it says anyone may.
+                if (servers.any { it.mayCreate }) {
+                    Secondary("Join by invite", Modifier.weight(1f)) { go(Screen.JoinChannel("")) }
+                    Primary("New channel", Modifier.weight(1f)) { go(Screen.NewChannel) }
+                } else {
+                    Primary("Join by invite", Modifier.weight(1f)) { go(Screen.JoinChannel("")) }
+                }
             }
         }
     }
@@ -303,6 +308,7 @@ private fun ServersTab(servers: List<ServerUi>, go: (Screen) -> Unit) {
                         Connection.Connected -> listOfNotNull(
                             server.address.takeIf { it != server.label },
                             "you run this server".takeIf { server.operator },
+                            "you help run this server".takeIf { server.serverAdmin && !server.operator },
                             when (server.waiting.size) {
                                 0 -> null
                                 1 -> "1 device waiting for approval"

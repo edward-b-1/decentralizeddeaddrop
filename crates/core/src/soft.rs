@@ -125,6 +125,7 @@ mod tests {
             max_age: 86_400,
             version: 1,
             issued: 1_800_000_000,
+            admins: Vec::new(),
         };
         let signed = owner.seal(&record);
         assert_eq!(signed.open::<ChannelRecord>(&owner.signing_key_der()), Ok(record));
@@ -144,6 +145,7 @@ mod tests {
             version: 1,
             members: vec![RosterMember { device: owner.device_id(), name: "Owner".into(), since: 1 }],
             issued: 1_800_000_000,
+            by: String::new(),
         };
         let signed = owner.seal(&roster);
         assert!(signed.open::<Roster>(&owner.signing_key_der()).is_ok());
@@ -153,7 +155,7 @@ mod tests {
     #[test]
     fn unknown_record_versions_are_refused() {
         let owner = SoftDevice::new();
-        let roster = Roster { v: 2, channel: "x".into(), version: 1, members: vec![], issued: 0 };
+        let roster = Roster { v: 2, channel: "x".into(), version: 1, members: vec![], issued: 0, by: String::new() };
         assert_eq!(owner.seal(&roster).open::<Roster>(&owner.signing_key_der()), Err(RecordError::UnknownVersion));
     }
 }

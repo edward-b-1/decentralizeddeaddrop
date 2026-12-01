@@ -41,6 +41,8 @@ data class MemberUi(
      * them, and nothing they send can be opened.
      */
     val distrusted: Boolean,
+    /** The owner has made them an admin: they can make invites, let people in and remove members. */
+    val admin: Boolean,
 )
 
 data class ChannelUi(
@@ -50,6 +52,8 @@ data class ChannelUi(
     /** Device ID of the owner. */
     val owner: String,
     val ownedByMe: Boolean,
+    /** This phone is the owner's or an admin's: it can make invites, let people in and remove members. */
+    val managedByMe: Boolean,
     /** Maximum message age in seconds. */
     val maxAge: Long,
     val members: List<MemberUi>,
@@ -93,14 +97,22 @@ data class ServerUi(
     val device: String,
     val address: String,
     val fingerprint: String,
+    /** This phone runs the server: it used an operator token made on the machine. */
     val operator: Boolean,
+    /** Someone who runs the server has made this phone a server admin, to help with it. */
+    val serverAdmin: Boolean,
+    /** The server lets this phone create channels. */
+    val mayCreate: Boolean,
     val connection: Connection,
     val channels: List<ChannelUi>,
     /** Channels asked to join and not yet taken up. */
     val asked: List<AskedUi>,
-    /** For the person who runs the server: devices waiting to be approved. */
+    /** For the people who run the server: devices waiting to be approved. */
     val waiting: List<String>,
-)
+) {
+    /** This phone runs the server or helps to: it can invite, approve and remove devices. */
+    val staff: Boolean get() = operator || serverAdmin
+}
 
 /** How far a message written on this phone has got. A message from someone else is always [Sent]. */
 enum class Sending {
@@ -246,6 +258,8 @@ object Servers {
                 address = address,
                 fingerprint = session.fingerprint(),
                 operator = session.isOperator(),
+                serverAdmin = session.isServerAdmin(),
+                mayCreate = session.mayCreate(),
                 connection = entry.connection,
                 channels = channels.sortedBy { it.name.lowercase() }.map { channel ->
                     val history = entry.history[channel.id]
@@ -256,11 +270,13 @@ object Servers {
                         name = channel.name,
                         owner = channel.owner,
                         ownedByMe = channel.ownedByMe,
+                        managedByMe = channel.managedByMe,
                         maxAge = channel.maxAge.toLong(),
                         members = channel.members.map {
                             MemberUi(
                                 it.device, it.name, it.hasLeft, it.leftConfirmed, it.missing,
                                 isMe = it.device == me, verified = it.device in entry.verified, distrusted = it.distrusted,
+                                admin = it.admin,
                             )
                         },
                         myName = channel.members.firstOrNull { it.device == me }?.name.orEmpty(),
@@ -274,7 +290,7 @@ object Servers {
                         lastTime = last?.sent ?: 0,
                         lastSending = last?.sending ?: Sending.Sent,
                         unread = history?.unread ?: 0,
-                        asking = if (channel.ownedByMe && !channel.unlisted) entry.asking[channel.id] ?: 0 else 0,
+                        asking = if (channel.managedByMe && !channel.unlisted) entry.asking[channel.id] ?: 0 else 0,
                         unlisted = channel.unlisted,
                         trouble = channel.trouble,
                     )
@@ -430,18 +446,23 @@ object Servers {
     }
 
     /**
-     * What is waiting on the person holding this phone: people asking to join channels
-     * they own, and devices to approve if they run the server. The server says when
-     * either changes, so this follows every sync.
+     * What is waiting on the person holding this phone: people asking to join, with an
+     * invite this phone made, channels it owns or is an admin of; and devices to approve
+     * if it runs the server or helps to. The server says when either changes, so this
+     * follows every sync.
      */
     private fun lookAround(entry: Entry) {
         val session = entry.session
-        val owned = session.channels().filter { it.ownedByMe && !it.unlisted }.map { it.id }
-        entry.asking.keys.retainAll(owned.toSet())
-        for (channel in owned) {
+        val managed = session.channels().filter { it.managedByMe && !it.unlisted }.map { it.id }
+        entry.asking.keys.retainAll(managed.toSet())
+        for (channel in managed) {
             runCatching { session.joinRequests(channel).size }.onSuccess { entry.asking[channel] = it }
         }
-        if (session.isOperator()) runCatching { session.waitingDevices() }.onSuccess { entry.waiting = it }
+        if (session.isOperator() || session.isServerAdmin()) {
+            runCatching { session.waitingDevices() }.onSuccess { entry.waiting = it }
+        } else {
+            entry.waiting = emptyList()
+        }
     }
 
     /** Collects what is waiting, then waits for the server to say there is more. */
@@ -547,6 +568,29 @@ object Servers {
         return addServer(link, password, label)
     }
 
+    /**
+     * Uses the operator code in a link, made on the machine the server runs on, to make
+     * this phone one of the people who run a server it is already on. It stays the
+     * device it was there, with its channels.
+     */
+    suspend fun becomeOperator(slot: Int, link: String) = on(slot) { session ->
+        try {
+            session.becomeOperator(link)
+        } catch (failure: EngineException.Refused) {
+            if (failure.message != "not accepted") throw failure
+            throw IllegalStateException(
+                "The server did not accept that code. Only an operator code works here: one made on the machine the server runs on, and not used yet.",
+            )
+        }
+    }
+
+    /** The same, for an address and token typed by hand, once the server at that address has shown this fingerprint. */
+    suspend fun becomeOperatorTyped(slot: Int, host: String, port: Int, fingerprint: String, token: String) {
+        val link = com.decentralizeddeaddrop.engine.linkFromParts(host, port.toUShort(), fingerprint, token)
+            ?: throw IllegalArgumentException("That address or token cannot be used. Check what you typed.")
+        becomeOperator(slot, link)
+    }
+
     /** The server a channel invite is for, if this phone is on it. */
     fun serverFor(link: String): Int? {
         val info = readLink(link) ?: return null
@@ -590,6 +634,9 @@ object Servers {
     }
 
     suspend fun removeMember(slot: Int, channel: String, device: String) = on(slot) { it.removeMember(channel, device) }
+
+    /** As the channel's owner: makes a member an admin of it, or takes that away. */
+    suspend fun setAdmin(slot: Int, channel: String, device: String, admin: Boolean) = on(slot) { it.setAdmin(channel, device, admin) }
 
     suspend fun setMaxAge(slot: Int, channel: String, seconds: Long) = on(slot) { it.setMaxAge(channel, seconds.toULong()) }
 
@@ -703,7 +750,9 @@ object Servers {
         if (gone) throw IllegalStateException("That message had already gone: the server has it. It was not deleted.")
     }
 
-    // For the phone that runs a server.
+    // For the phone that runs a server, and where a server admin may, for one that helps to.
+    suspend fun setAnyoneCreates(slot: Int, anyone: Boolean) = on(slot) { it.setAnyoneCreates(anyone) }
+    suspend fun setServerAdmin(slot: Int, device: String, admin: Boolean) = on(slot) { it.setServerAdmin(device, admin) }
     suspend fun inviteToServer(slot: Int): String = on(slot) { it.inviteToServer() }
     suspend fun waysIn(slot: Int): WaysInInfo = on(slot) { it.waysIn() }
     suspend fun setWaysIn(slot: Int, open: Boolean, tokens: Boolean, approval: Boolean) = on(slot) { it.setWaysIn(open, tokens, approval) }
