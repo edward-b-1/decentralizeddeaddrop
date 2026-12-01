@@ -446,10 +446,17 @@ same rules.
 Logging follows Pocket Radio's rule: nothing that identifies a user or device is logged
 (no IDs, addresses, tokens or channel names).
 
-One exception, decided 2026-11-26: to stop someone guessing the server password, the
-server counts **wrong** password attempts per network address for ten minutes, and logs
-each one with the address so that a firewall tool can ban the guesser. Someone who knows
-the password is never recorded, and neither is anyone using another way in.
+Two exceptions, both so that a firewall tool can ban the caller:
+
+- Decided 2026-11-26: to stop someone guessing the server password, the server counts
+  **wrong** password attempts per network address for ten minutes, and logs each one
+  with the address. Someone who knows the password is never recorded, and neither is
+  anyone using another way in.
+- Added 2026-12-01: a request for a path the server has never had is logged with the
+  address, when the path is outside `/v1/` and is not `/` or `/favicon.ico`. That is a
+  scanner looking for some other program. A phone asks for nothing outside `/v1/`,
+  whatever its version, so no phone is recorded; nor is someone who opens the server's
+  address in a browser. The path itself is not written.
 
 ## 9. Receiving messages in the background
 

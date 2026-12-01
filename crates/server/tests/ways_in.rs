@@ -423,3 +423,42 @@ async fn a_password_guess_on_a_server_without_a_password_is_logged_too() {
     assert_eq!(attempt(&server, "203.0.113.7", "guess").await, StatusCode::FORBIDDEN);
     assert_eq!(server.state.failure_log.captured().len(), 1);
 }
+
+#[tokio::test]
+async fn a_request_for_a_path_the_app_never_asks_for_is_logged_with_the_callers_address() {
+    let server = Server::new().await;
+    server.state.failure_log.capture();
+    let from = |address: &str| Some(address.parse().unwrap());
+
+    // What a phone asks for leaves no address behind: a route that exists, one that
+    // fails, a channel that is not there, and a route only a newer server would have.
+    let phone = server.phone().await;
+    let token = Some(phone.token.as_str());
+    for (path, token, expected) in [
+        ("/v1/server", None, StatusCode::OK),
+        ("/v1/channels", None, StatusCode::UNAUTHORIZED),
+        ("/v1/channels/nosuchchannel", token, StatusCode::NOT_FOUND),
+        ("/v1/not-built-yet", token, StatusCode::NOT_FOUND),
+    ] {
+        let (status, _) = call_from(&server.router, from("198.51.100.20"), GET, path, token, None).await;
+        assert_eq!(status, expected, "{path}");
+    }
+    // Nor does someone who opens the server's address in a browser.
+    for path in ["/", "/favicon.ico"] {
+        let (status, _) = call_from(&server.router, from("198.51.100.21"), GET, path, None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(server.state.failure_log.captured(), Vec::<String>::new());
+
+    // Looking for some other program does, whatever the method. The path is not written.
+    for (method, path) in [(GET, "/.env"), (POST, "/wp-login.php"), (GET, "/cgi-bin/luci/;stok=/locale?form=x")] {
+        let (status, _) = call_from(&server.router, from("203.0.113.7"), method, path, None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let lines = server.state.failure_log.captured();
+    assert_eq!(lines.len(), 3);
+    let now = deaddropd::logging::utc(server.state.clock.now());
+    for line in &lines {
+        assert_eq!(line, &format!("{now} no-such-route from=203.0.113.7"));
+    }
+}

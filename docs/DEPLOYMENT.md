@@ -126,18 +126,31 @@ It cannot read messages, and it cannot add anyone to a channel (PROTOCOL.md sect
 It does know which devices are registered, which channels exist and what they are
 called, who is in them, and when messages pass through.
 
-Its log has one line for each request, with no address and no identifier in it. The one
-exception is a wrong **server password**, which is logged with the address it came from
-so that a firewall tool can act on it:
+Its log has one line for each request, with no address and no identifier in it. There
+are two exceptions, each logged with the address it came from so that a firewall tool
+can act on it:
 
 ```
 2026-11-26T18:20:05Z password-failure from=203.0.113.7
+2026-12-01T14:02:11Z no-such-route from=203.0.113.7
 ```
 
-The server already refuses an address after ten wrong passwords in ten minutes.
-`deploy/fail2ban/` has files for blocking such an address at the firewall as well.
+- **A wrong server password.** The server already refuses an address after ten wrong
+  passwords in ten minutes.
+- **A request for a path the server has never had**, such as `/.env` or `/wp-login.php`:
+  a scanner looking for some other program. Only paths outside `/v1/` count, and not `/`
+  or `/favicon.ico`, so nobody using the app is recorded, and nor is someone who opens
+  the server's address in a browser. These requests reach nothing; banning their senders
+  is tidiness more than defence.
+
+`deploy/fail2ban/` has a filter and a jail for each, for blocking such an address at
+the firewall. Copy the `filter.d-*` files into `/etc/fail2ban/filter.d/` and the
+`jail.d-*` files into `/etc/fail2ban/jail.d/`, without the prefix, and restart fail2ban.
 fail2ban reads the lines and matches them; an address on fail2ban's own ignore list
 (often the administrator's) is, as always, never banned.
+
+A scanner that never completes a TLS 1.3 connection, or does not speak HTTP, is not
+logged at all: it gets no further than the refusal.
 
 If you put the server behind Docker Desktop, a load balancer or anything else that hides
 callers' addresses, every caller looks the same to the password limit. On an ordinary

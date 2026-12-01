@@ -85,9 +85,10 @@ Keep the key file safe and backed up: phones recognise the server by it.
       </div>
       <div class="stack">
         <h2>What the server logs</h2>
-        <p class="soft">One line for each request, with no address and no identifier in it. The single exception is a wrong server password, which is logged with the address it came from so that a firewall tool can block the guesser.</p>
-        <div class="term flat"><pre>2026-11-26T18:20:05Z password-failure from=203.0.113.7</pre></div>
-        <p class="soft">Someone who knows the password is never recorded, and neither is anyone using another way in.</p>
+        <p class="soft">One line for each request, with no address and no identifier in it. There are two exceptions, each logged with the address it came from so that a firewall tool can block the caller: a wrong server password, and a request for something the server has never had, which is a scanner looking for some other program.</p>
+        <div class="term flat"><pre>2026-11-26T18:20:05Z password-failure from=203.0.113.7
+2026-12-01T14:02:11Z no-such-route from=203.0.113.7</pre></div>
+        <p class="soft">Someone who knows the password is never recorded, and neither is anyone using another way in. The app never asks for anything that is logged the second way.</p>
       </div>
     </div>
   </section>

@@ -110,7 +110,8 @@ pub struct AppState {
     /// A random name this server gave itself; devices sign it into every sign-in.
     pub server_id: Arc<str>,
     pub failures: Arc<Mutex<Failures>>,
-    /// Where wrong server passwords are logged, with the caller's address.
+    /// Where the lines that carry the caller's address are logged: wrong server
+    /// passwords, and requests for paths this server has never had.
     pub failure_log: FailureLog,
     wake: broadcast::Sender<(Arc<str>, Wake)>,
 }

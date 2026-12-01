@@ -56,13 +56,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/queue/ack", post(queue::ack))
         .route("/v1/events", get(queue::events))
         .layer(DefaultBodyLimit::max(4 * MAX_BODY_BYTES))
-        .layer(middleware::from_fn(logging::log))
+        .layer(middleware::from_fn_with_state(state.clone(), logging::log))
         .with_state(state)
 }
 
 /// Serves the API over TLS on `listener` until `shutdown` completes, then gives open
 /// connections ten seconds to finish. Each request carries the network address it came
-/// from, which only the wrong-password limit ever looks at.
+/// from, which is looked at only for a wrong server password and for a request that
+/// matched no route (see [`logging`]).
 pub async fn serve_tls(
     listener: std::net::TcpListener,
     state: AppState,

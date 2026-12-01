@@ -68,10 +68,12 @@ at all. Database errors are logged as the words "database error" in release buil
 GET /v1/channels/{channel} 401 0ms
 ```
 
-### The one exception: wrong server passwords
+### The two exceptions
 
-A wrong server password is logged with the time (UTC) and the address it came from, so a
-firewall tool can ban whoever is guessing:
+Two things are logged with the time (UTC) and the address they came from, so that a
+firewall tool can ban the caller.
+
+**A wrong server password:**
 
 ```
 2026-11-26T18:20:05Z password-failure from=203.0.113.7
@@ -82,10 +84,27 @@ firewall tool can ban whoever is guessing:
 - `password-refused`: the attempt was turned away unchecked, because that address had
   already sent ten wrong passwords in ten minutes.
 
-Nothing else is ever logged with an address. Someone who knows the password does not
-appear, nor does anyone using an invite or any other way in.
+Someone who knows the password does not appear, nor does anyone using an invite or any
+other way in.
 
-Example fail2ban files are in `deploy/fail2ban/`. `docs/DEPLOYMENT.md` covers running the server on a machine of your own.
+**A request for a path this server has never had**, which is what a scanner looking for
+some other program sends:
+
+```
+2026-12-01T14:02:11Z no-such-route from=203.0.113.7
+```
+
+Only a path outside `/v1/` counts, and not `/` or `/favicon.ico`. The app asks for
+nothing outside `/v1/`, so nobody using it appears, even with an app newer than the
+server that asks for routes the server lacks. Someone who merely opens the server's
+address in a browser does not appear either. The path asked for is not written.
+
+A caller who never completes a TLS 1.3 connection, or does not speak HTTP, reaches
+nothing that logs and is not recorded at all.
+
+Nothing else is ever logged with an address.
+
+Example fail2ban files for both lines are in `deploy/fail2ban/`. `docs/DEPLOYMENT.md` covers running the server on a machine of your own.
 
 ## API (version 1)
 

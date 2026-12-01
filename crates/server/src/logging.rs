@@ -1,22 +1,30 @@
-//! Request logging that cannot identify anyone, and the one log that deliberately can.
+//! Request logging that cannot identify anyone, and the two lines that deliberately can.
 //!
 //! A request line holds the method, the route *pattern* (`/v1/channels/{channel}`,
 //! never the real path), the status and the time taken. No device IDs, channel IDs,
 //! names, addresses, tokens or query strings. Successful queue traffic is not logged at
 //! all, so the log does not even record when messages moved.
 //!
-//! The exception is a wrong server password: that is logged with the address it came
-//! from, so a firewall tool can ban whoever is guessing ([`password_line`]). Nobody who
-//! knows the password, and nobody using any other way in, ever appears.
+//! Two things are logged with the address they came from, so that a firewall tool can
+//! ban the caller:
+//!
+//! - A wrong server password ([`password_line`]). Nobody who knows the password, and
+//!   nobody using any other way in, ever appears.
+//! - A request for something this server has never had ([`probe_line`]): a path outside
+//!   `/v1/`, which is what a scanner looking for some other program asks for. The app
+//!   asks for nothing outside `/v1/`, whatever its version, so nobody using it appears
+//!   ([`is_probe`]).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{MatchedPath, Request};
+use axum::extract::{ConnectInfo, MatchedPath, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+
+use crate::state::AppState;
 
 const QUIET_WHEN_OK: [&str; 4] = ["/v1/channels/{channel}/messages", "/v1/queue", "/v1/queue/ack", "/v1/events"];
 
@@ -45,8 +53,30 @@ pub fn password_line(unix_time: i64, event: PasswordEvent, address: Option<IpAdd
         PasswordEvent::Failure => "failure",
         PasswordEvent::Refused => "refused",
     };
-    let from = address.map_or("unknown".to_owned(), |address| address.to_canonical().to_string());
-    format!("{} password-{event} from={from}", utc(unix_time))
+    format!("{} password-{event} from={}", utc(unix_time), from(address))
+}
+
+/// Whether a request that matched no route is logged with the caller's address.
+///
+/// Not under `/v1/`: a phone whose app is newer than this server asks for routes the
+/// server does not have yet, and must not be banned for it. Not `/` or `/favicon.ico`:
+/// that is what a browser asks for when someone merely opens the server's address.
+/// Everything else is somebody looking for a program that is not here.
+pub fn is_probe(path: &str) -> bool {
+    !(path == "/" || path == "/favicon.ico" || path == "/v1" || path.starts_with("/v1/"))
+}
+
+/// One line for a firewall tool to read, e.g.
+/// `2026-12-01T14:02:11Z no-such-route from=203.0.113.7`.
+/// The path asked for is never written: it is the caller's text, and says nothing a
+/// ban needs.
+pub fn probe_line(unix_time: i64, address: Option<IpAddr>) -> String {
+    format!("{} no-such-route from={}", utc(unix_time), from(address))
+}
+
+/// The caller's address the way a firewall expects it, or `unknown`.
+fn from(address: Option<IpAddr>) -> String {
+    address.map_or("unknown".to_owned(), |address| address.to_canonical().to_string())
 }
 
 /// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -65,7 +95,8 @@ pub fn utc(unix_time: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// Where wrong-password lines go: standard output, or a list in memory for tests.
+/// Where the lines that carry an address go: standard output, or a list in memory for
+/// tests.
 #[derive(Clone, Default)]
 pub struct FailureLog {
     captured: Arc<Mutex<Option<Vec<String>>>>,
@@ -90,13 +121,19 @@ impl FailureLog {
     }
 }
 
-pub async fn log(request: Request, next: Next) -> Response {
+pub async fn log(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let route = request.extensions().get::<MatchedPath>().map(|path| path.as_str().to_owned());
+    // The address is looked at only for a request that matched nothing.
+    let probe = (route.is_none() && is_probe(request.uri().path()))
+        .then(|| request.extensions().get::<ConnectInfo<SocketAddr>>().map(|info| info.0.ip()));
     let started = Instant::now();
     let response = next.run(request).await;
     if let Some(line) = line(&method, route.as_deref(), response.status(), started.elapsed()) {
         println!("{line}");
+    }
+    if let Some(address) = probe {
+        state.failure_log.write(probe_line(state.clock.now(), address));
     }
     response
 }
@@ -127,6 +164,26 @@ mod tests {
         let mapped = "::ffff:203.0.113.7".parse().ok();
         assert!(password_line(0, PasswordEvent::Failure, mapped).ends_with("from=203.0.113.7"));
         assert!(password_line(0, PasswordEvent::Failure, None).ends_with("from=unknown"));
+    }
+
+    #[test]
+    fn probe_lines_carry_a_time_and_the_callers_address() {
+        let v4 = "203.0.113.7".parse().ok();
+        assert_eq!(probe_line(1_800_000_000, v4), "2027-01-15T08:00:00Z no-such-route from=203.0.113.7");
+        let mapped = "::ffff:203.0.113.7".parse().ok();
+        assert!(probe_line(0, mapped).ends_with("from=203.0.113.7"));
+        assert!(probe_line(0, None).ends_with("from=unknown"));
+    }
+
+    #[test]
+    fn only_a_path_the_app_never_asks_for_is_a_probe() {
+        for path in ["/.env", "/wp-login.php", "/admin", "/v2/server", "/v1x", "/index.html", "//", "/V1/server"] {
+            assert!(is_probe(path), "{path}");
+        }
+        // A route from a newer version of the app, and what a browser asks for by itself.
+        for path in ["/v1/not-built-yet", "/v1/", "/v1", "/", "/favicon.ico"] {
+            assert!(!is_probe(path), "{path}");
+        }
     }
 
     #[test]

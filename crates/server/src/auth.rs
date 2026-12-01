@@ -122,8 +122,8 @@ async fn signed_in(state: &AppState, token: &str) -> ApiResult<(Auth, bool)> {
         .await
 }
 
-/// The network address a request came from. Only registration asks for it, and only
-/// uses it when a server password is wrong.
+/// The network address a request came from. Of the routes, only registration asks for
+/// it, and only uses it when a server password is wrong.
 pub struct Peer(pub Option<IpAddr>);
 
 impl<S: Sync> FromRequestParts<S> for Peer {

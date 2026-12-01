@@ -39,8 +39,9 @@ design it receives as little as possible:
   only the members of the channel can open them.
 - **It keeps messages** only until every member has received them, or until the maximum
   age the channel's owner has set, and then wipes them.
-- **Its log** records no addresses and no identifiers, with one exception: an address
-  that gets the server's password wrong.
+- **Its log** records no addresses and no identifiers, with two exceptions: an address
+  that gets the server's password wrong, and an address that asks the server for
+  something it has never had, which the app never does.
 
 Taking a server off your phone (Servers → the server → Remove from this phone) deletes
 your device, your place in its channels and the channels you own from that server. One
