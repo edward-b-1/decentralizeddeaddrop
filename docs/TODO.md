@@ -17,9 +17,11 @@ that they are not reopened by accident. Started 27 November 2026.
 
 ## Trying it for real
 
-Version 0.1.0 has run on one real phone, as the operator of a real server (27 November
-2026). Version 0.1.1 (the icon and the encrypted message database) has run on the
-emulator only. Still untried:
+Versions 0.1.0 and 0.1.1 have run on one real phone, as the operator of a real server
+(27 November 2026). Version 0.1.2 (2 December 2026: the fixes from the security audit,
+server admins, channel admins, and sending that waits and says so) has run on the
+emulator only, including the update from 0.1.1 with its channels and history, against a
+server updated the same way. Still untried:
 
 - [ ] Two real phones in one channel: messages both ways, join requests, safety numbers
       compared by scanning.

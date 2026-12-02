@@ -14,8 +14,8 @@ android {
         // Android 12+: hardware-backed key agreement keys, as in Pocket Radio.
         minSdk = 31
         targetSdk = 37
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
         // The engine (Rust) is built for phones and for the emulator: see build-engine.sh.
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }

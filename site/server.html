@@ -55,7 +55,7 @@
 Keep the key file safe and backed up: phones recognise the server by it.
 <span class="dim">Server fingerprint (phones recognise the server by this; it is part of every link):</span>
     <span class="hi">znpe-pjc5-5xy7-et44-kfch-uw5z-dhaq-toe5-r6hf-xzky-ddzb-xkup-2erq</span>
-<span class="dim">Operator token (shown once; the first device to register with it runs this server):</span>
+<span class="dim">Operator token (shown once; the first device to use it runs this server):</span>
     5v2vdu44gupshjqjuovpo2aayjpigc3c
 <span class="dim">Link for the operator's phone (holds the operator token):</span>
     deaddrop://203.0.113.7:7443/#fp=znpepjc55xy7et44kfchuw5zdhaqtoe5r6hfxzkyddzbxkup2erq&amp;t=5v2vdu44gupshjqjuovpo2aayjpigc3c
@@ -65,6 +65,7 @@ Keep the key file safe and backed up: phones recognise the server by it.
           <p class="small">Example output, captured from a throwaway server that no longer exists. Its address is one reserved for documentation, which no machine on the internet can have, and its fingerprint and token belong to nothing.</p></div></li>
         <li><div class="say"><h3>Become the operator</h3><p class="soft">In the app: Servers, Add a server, Scan a QR code, and point the phone at the terminal. That phone now runs the server: it switches the ways in on and off, makes invites and approves devices.</p></div></li>
         <li><div class="say"><h3>Let people in</h3><p class="soft">From the operator's phone: Servers, your server, Invite a device. Each invite lets one new phone on, once.</p></div></li>
+        <li><div class="say"><h3>Decide who creates channels</h3><p class="soft">To begin with only you can. Under Servers, your server, you can switch on "Anyone can create channels", or make particular people server admins, who can also invite and remove devices.</p></div></li>
       </ol>
       <p class="soft">Prefer no Docker? The server is a single program with a systemd unit file. The <a href="https://github.com/edward-b-1/decentralizeddeaddrop/blob/main/docs/DEPLOYMENT.md">full guide</a> covers that, updating, and using a certificate of your own.</p>
     </div>

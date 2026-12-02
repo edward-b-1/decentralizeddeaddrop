@@ -70,8 +70,8 @@
       <div class="prose">
         <h2>Channels and the member list</h2>
         <p>A channel is a group chat on one server. A two-person conversation is a channel with two members.</p>
-        <p>Whoever creates a channel owns it. Joining takes an invite from the owner, after which you ask to join and the owner lets you in. Nobody is put in a channel without asking.</p>
-        <p>The owner's phone signs the whole member list, and every change is a new list with a higher version. Phones never accept an older one. So the server cannot add a member, and cannot keep one the owner removed.</p>
+        <p>Whoever creates a channel owns it, and can make other members admins. Joining takes an invite from the owner or an admin, after which you ask to join and whoever made the invite lets you in. Nobody is put in a channel without asking.</p>
+        <p>The owner's phone, or an admin's, signs the whole member list, and every change is a new list with a higher version. Phones never accept an older one, and accept an admin's list only if the owner has signed that person in as an admin. So the server cannot add a member, and cannot keep one who was removed.</p>
       </div>
       <div class="prose">
         <h2>How messages are sealed</h2>
@@ -118,7 +118,7 @@
           <tbody>
             <tr><td>Refuse service, or drop or delay messages</td><td>Read any message. It never holds a key.</td></tr>
             <tr><td>See which devices are in which channel, the names they chose there, and when they send</td><td>Forge a message from a member. Messages are signed.</td></tr>
-            <tr><td>See message sizes (rounded up to fixed steps) and the addresses phones connect from</td><td>Add a member that other phones accept, or keep one the owner removed</td></tr>
+            <tr><td>See message sizes (rounded up to fixed steps) and the addresses phones connect from</td><td>Add a member that other phones accept, or keep one who was removed</td></tr>
             <tr><td>Keep sealed copies it claims to have wiped</td><td>Open them later, even with a phone seized afterwards</td></tr>
           </tbody>
         </table>
@@ -143,7 +143,7 @@
         <ul class="list">
         <li><b>Lose your phone, lose your messages</b><span>And your place in every channel. There is no backup and no way to sign in again.</span></li>
         <li><b>New members see nothing from before</b><span>Neither does a new phone. The server has no history to give.</span></li>
-        <li><b>A channel depends on its owner's phone</b><span>If the owner loses it, the channel can no longer change. Members can still leave.</span></li>
+        <li><b>A channel depends on its owner's phone</b><span>If the owner loses it, the channel's name, settings and admins can no longer change, and it cannot be deleted. Its admins can still let people in and remove them, and members can still leave.</span></li>
         <li><b>Someone has to run the server</b><span>And keep its key file safe.</span></li>
         <li><b>It uses some battery</b><span>Staying connected without a push service is not free.</span></li>
         <li><b>Text only, Android only, for now</b><span>Pictures, audio and video are planned.</span></li>
