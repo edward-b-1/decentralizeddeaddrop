@@ -117,23 +117,22 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Prepares a server on `store`. On a database with no operator yet, also returns a
-    /// new one-time operator token: the first device to register with it runs the server.
-    pub async fn open(store: Store) -> ApiResult<(AppState, Option<String>)> {
-        let (server_id, operator_token) = store
+    /// Prepares a server on `store`.
+    ///
+    /// It makes no operator token, and leaves alone one that is waiting to be used: a
+    /// token is made only where somebody will see it (`first_operator_token`,
+    /// `new_operator_token`), and a restart must not spend it for them.
+    pub async fn open(store: Store) -> ApiResult<AppState> {
+        let server_id = store
             .run(|db| {
-                let server_id = match store::get_meta(db, "server_id")? {
+                Ok(match store::get_meta(db, "server_id")? {
                     Some(id) => id,
                     None => {
                         let id = random_id();
                         store::set_meta(db, "server_id", &id)?;
                         id
                     }
-                };
-                let has_operator: bool =
-                    db.query_row("SELECT EXISTS (SELECT 1 FROM devices WHERE operator = 1)", [], |row| row.get(0))?;
-                let operator_token = if has_operator { None } else { Some(new_operator_token(db)?) };
-                Ok((server_id, operator_token))
+                })
             })
             .await?;
         let (wake, _) = broadcast::channel(1024);
@@ -145,7 +144,7 @@ impl AppState {
             failure_log: FailureLog::default(),
             wake,
         };
-        Ok((state, operator_token))
+        Ok(state)
     }
 
     pub fn wake(&self, device: &str, kind: Wake) {
@@ -162,6 +161,24 @@ impl AppState {
     pub fn subscribe(&self) -> broadcast::Receiver<(Arc<str>, Wake)> {
         self.wake.subscribe()
     }
+}
+
+/// Whether any device runs this server yet.
+pub fn has_operator(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    db.query_row("SELECT EXISTS (SELECT 1 FROM devices WHERE operator = 1)", [], |row| row.get(0))
+}
+
+/// For a server nobody runs yet, a new one-time operator token: the first device to use
+/// it runs the server. `None` once a device does.
+///
+/// The token is the credential for running the server until it is used, so the caller
+/// must put it only where the person setting the server up will see it, and never in a
+/// log that is kept.
+pub fn first_operator_token(db: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    if has_operator(db)? {
+        return Ok(None);
+    }
+    new_operator_token(db).map(Some)
 }
 
 /// Replaces the operator token with a new one; only its hash is stored.

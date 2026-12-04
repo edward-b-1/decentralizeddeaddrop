@@ -27,9 +27,9 @@ async fn a_new_server_lets_in_only_invited_devices() {
 
 #[tokio::test]
 async fn the_operator_token_works_exactly_once() {
-    let (state, token) = deaddropd::AppState::open(deaddropd::Store::in_memory().unwrap()).await.unwrap();
+    let state = deaddropd::AppState::open(deaddropd::Store::in_memory().unwrap()).await.unwrap();
     let router = deaddropd::router(state.clone());
-    let token = token.unwrap();
+    let token = first_operator_token(&state).await.unwrap();
 
     let mut first = registration(&SoftDevice::new());
     first["token"] = json!(token);
@@ -42,8 +42,23 @@ async fn the_operator_token_works_exactly_once() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // And a server that already has an operator does not issue another token on restart.
-    let (_, again) = deaddropd::AppState::open(state.store.clone()).await.unwrap();
-    assert!(again.is_none());
+    let again = deaddropd::AppState::open(state.store.clone()).await.unwrap();
+    assert!(first_operator_token(&again).await.is_none());
+}
+
+#[tokio::test]
+async fn a_restart_leaves_a_waiting_operator_token_alone() {
+    // The token is made on the machine, in a terminal. The service may restart before
+    // the phone uses it, and its own start-up must not replace the token.
+    let state = deaddropd::AppState::open(deaddropd::Store::in_memory().unwrap()).await.unwrap();
+    let token = state.store.run(|db| Ok(deaddropd::state::new_operator_token(db)?)).await.unwrap();
+
+    let restarted = deaddropd::AppState::open(state.store.clone()).await.unwrap();
+    let router = deaddropd::router(restarted);
+    let mut body = registration(&SoftDevice::new());
+    body["token"] = json!(token);
+    let (status, reply) = call(&router, POST, "/v1/devices", None, Some(body)).await;
+    assert_eq!((status, &reply["operator"]), (StatusCode::CREATED, &json!(true)));
 }
 
 #[tokio::test]

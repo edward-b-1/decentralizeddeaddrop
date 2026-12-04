@@ -2,7 +2,8 @@
 #
 #   cp env.example .env        and set DEADDROP_PUBLIC in it
 #   docker compose up -d --build
-#   docker compose logs --no-log-prefix deaddropd      (the first start prints the operator's link and QR code)
+#   docker compose exec deaddropd /deaddropd operator-token --db /data/deaddrop.db --public <the same address>
+#                              (prints the operator's link and QR code; it is never in the log)
 #
 # See docs/DEPLOYMENT.md.
 services:
@@ -25,8 +26,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    # The log holds no identifiers except the addresses that got a server password wrong.
-    # Keep little of it.
+    # The log holds no identifiers except the addresses that got a server password wrong
+    # or asked for a path the server never had. Keep little of it.
     logging:
       driver: json-file
       options:

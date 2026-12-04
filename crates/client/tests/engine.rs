@@ -35,7 +35,9 @@ impl TestServer {
     /// A server as it is when first started: only the people who run it create channels.
     fn installed() -> TestServer {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (state, operator_token) = runtime.block_on(AppState::open(Store::in_memory().unwrap())).unwrap();
+        let state = runtime.block_on(AppState::open(Store::in_memory().unwrap())).unwrap();
+        let operator_token =
+            runtime.block_on(state.store.run(|db| Ok(deaddropd::state::first_operator_token(db)?))).unwrap();
         let files = std::env::temp_dir().join(format!("deaddrop-client-test-{}", random_id()));
         std::fs::create_dir(&files).unwrap();
         let (identity, _) = tls::load_or_create(&files.join("cert.pem"), &files.join("key.pem")).unwrap();

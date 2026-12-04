@@ -50,8 +50,11 @@ server updated the same way. Still untried:
 
 ## The server and deployment
 
-- [ ] `deaddropd operator-token` as root on a systemd install writes to a database owned
-      by the service's own user. Tried only for reading (`fingerprint`).
+- [ ] `deaddropd operator-token` as root on a real systemd install. It is now how the
+      operator's link is made there (3 December 2026: the token is no longer written to
+      the log). Tried in a container with the server running as its own user and the
+      command as root, with the server running and stopped: the token worked and no file
+      changed owner. Not yet tried under the unit file itself.
 - [ ] The website advertises HTTP/3 but the firewall only opens TCP 443. Harmless
       (browsers fall back); open UDP 443 or stop advertising it.
 - [ ] A second way to ship the server than "build it yourself": a published container

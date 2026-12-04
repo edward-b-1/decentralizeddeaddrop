@@ -99,11 +99,12 @@ impl Server {
 
     /// A server as it is when first started: only the people who run it create channels.
     pub async fn installed() -> Server {
-        let (state, operator_token) = AppState::open(Store::in_memory().unwrap()).await.unwrap();
+        let state = AppState::open(Store::in_memory().unwrap()).await.unwrap();
+        let operator_token = first_operator_token(&state).await;
         let router = deaddropd::router(state.clone());
         let device = SoftDevice::new();
         let mut body = registration(&device);
-        body["token"] = json!(operator_token.expect("a new server issues an operator token"));
+        body["token"] = json!(operator_token.expect("a server nobody runs yet issues an operator token"));
         let (status, reply) = call(&router, POST, "/v1/devices", None, Some(body)).await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(reply["operator"], json!(true));
@@ -312,6 +313,11 @@ pub fn roster_by(signer: &Phone, channel: &str, version: u64, members: &[(&Phone
 
 pub fn encoded(text: &str) -> String {
     b64(text.as_bytes())
+}
+
+/// The operator token a server nobody runs yet shows when it is started in a terminal.
+pub async fn first_operator_token(state: &AppState) -> Option<String> {
+    state.store.run(|db| Ok(deaddropd::state::first_operator_token(db)?)).await.unwrap()
 }
 
 /// A scratch directory that is removed again when the test ends.

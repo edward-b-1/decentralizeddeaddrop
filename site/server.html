@@ -46,24 +46,22 @@
 <span class="dim">$</span> cd decentralizeddeaddrop/deploy
 <span class="dim">$</span> cp env.example .env
 <span class="dim">$</span> nano .env        <span class="dim"># set DEADDROP_PUBLIC to &lt;your address&gt;:7443</span></pre></div></div></li>
-        <li><div class="say"><h3>Start it</h3><p class="soft">The first build takes a few minutes. The log of the first start shows the fingerprint, a one-time operator token, and a link and QR code holding both.</p>
+        <li><div class="say"><h3>Start it</h3><p class="soft">The first build takes a few minutes.</p>
+          <div class="term flat"><pre><span class="dim">$</span> docker compose up -d --build</pre></div></div></li>
+        <li><div class="say"><h3>Become the operator</h3><p class="soft">Make the operator's link, in a terminal on the server. It holds the server's fingerprint and a one-time operator token. The token is shown in that terminal and nowhere else: the server never writes one to its log.</p>
           <div class="term">
-            <div class="term-bar"><b>docker compose logs deaddropd</b><span class="dim">first start</span></div>
-            <pre><span class="dim">$</span> docker compose up -d --build
-<span class="dim">$</span> docker compose logs --no-log-prefix deaddropd</pre>
-            <pre>Made this server's key (/data/deaddrop.key.pem) and certificate (/data/deaddrop.cert.pem).
-Keep the key file safe and backed up: phones recognise the server by it.
-<span class="dim">Server fingerprint (phones recognise the server by this; it is part of every link):</span>
-    <span class="hi">znpe-pjc5-5xy7-et44-kfch-uw5z-dhaq-toe5-r6hf-xzky-ddzb-xkup-2erq</span>
-<span class="dim">Operator token (shown once; the first device to use it runs this server):</span>
+            <div class="term-bar"><b>deaddropd operator-token</b><span class="dim">once the server is running</span></div>
+            <pre><span class="dim">$</span> docker compose exec deaddropd /deaddropd operator-token \
+      --db /data/deaddrop.db --public <span class="hi">&lt;your address&gt;</span>:7443</pre>
+            <pre><span class="dim">Operator token (shown once; the first device to use it runs this server):</span>
     5v2vdu44gupshjqjuovpo2aayjpigc3c
 <span class="dim">Link for the operator's phone (holds the operator token):</span>
     deaddrop://203.0.113.7:7443/#fp=znpepjc55xy7et44kfchuw5zdhaqtoe5r6hfxzkyddzbxkup2erq&amp;t=5v2vdu44gupshjqjuovpo2aayjpigc3c
 <span class="dim">Or scan it in the app (Servers, Add a server, Scan a QR code):</span></pre>
             <div class="qr-box"><svg class="qr" viewBox="0 0 53 53" role="img" aria-label="QR code of the link above"><rect width="53" height="53" class="qr-light"/><use href="#qr" class="qr-dark"/></svg></div>
           </div>
-          <p class="small">Example output, captured from a throwaway server that no longer exists. Its address is one reserved for documentation, which no machine on the internet can have, and its fingerprint and token belong to nothing.</p></div></li>
-        <li><div class="say"><h3>Become the operator</h3><p class="soft">In the app: Servers, Add a server, Scan a QR code, and point the phone at the terminal. That phone now runs the server: it switches the ways in on and off, makes invites and approves devices.</p></div></li>
+          <p class="small">Example output. The token, link and code were captured from a throwaway server that no longer exists. Its address is one reserved for documentation, which no machine on the internet can have, and its fingerprint and token belong to nothing.</p>
+          <p class="soft">In the app: Servers, Add a server, Scan a QR code, and point the phone at the terminal. That phone now runs the server: it switches the ways in on and off, makes invites and approves devices.</p></div></li>
         <li><div class="say"><h3>Let people in</h3><p class="soft">From the operator's phone: Servers, your server, Invite a device. Each invite lets one new phone on, once.</p></div></li>
         <li><div class="say"><h3>Decide who creates channels</h3><p class="soft">To begin with only you can. Under Servers, your server, you can switch on "Anyone can create channels", or make particular people server admins, who can also invite and remove devices.</p></div></li>
       </ol>
@@ -89,7 +87,7 @@ Keep the key file safe and backed up: phones recognise the server by it.
         <p class="soft">One line for each request, with no address and no identifier in it. There are two exceptions, each logged with the address it came from so that a firewall tool can block the caller: a wrong server password, and a request for something the server has never had, which is a scanner looking for some other program.</p>
         <div class="term flat"><pre>2026-11-26T18:20:05Z password-failure from=203.0.113.7
 2026-12-01T14:02:11Z no-such-route from=203.0.113.7</pre></div>
-        <p class="soft">Someone who knows the password is never recorded, and neither is anyone using another way in. The app never asks for anything that is logged the second way.</p>
+        <p class="soft">Someone who knows the password is never recorded, and neither is anyone using another way in. The app never asks for anything that is logged the second way. The operator token is never in the log either.</p>
       </div>
     </div>
   </section>

@@ -23,7 +23,8 @@ fn on_disk(directory: &Path, needle: &[u8]) -> bool {
 /// A server on a real database file with an owner and one member in a channel.
 async fn file_server(directory: &Path, max_age: u64) -> (Server, Phone, Phone, String) {
     let store = Store::open(&directory.join("deaddrop.db")).unwrap();
-    let (state, operator_token) = AppState::open(store).await.unwrap();
+    let state = AppState::open(store).await.unwrap();
+    let operator_token = first_operator_token(&state).await;
     let router = deaddropd::router(state.clone());
     let device = SoftDevice::new();
     let mut body = registration(&device);

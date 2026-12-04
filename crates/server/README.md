@@ -18,16 +18,28 @@ deaddropd operator-token [--db FILE] [--public HOST:PORT]
 --no-tls                Plain HTTP (development, or behind a local TLS proxy)
 ```
 
-On first start the server prints:
-- its **fingerprint**, which phones use to recognise it;
-- a one-time **operator token**: the first device to use it runs the server;
-- with `--public`, a ready-made `deaddrop://` link holding both, and the same link as a QR
-  code drawn in the terminal, to scan with the app.
+At each start the server prints its **fingerprint**, which phones use to recognise it.
 
-`operator-token` issues a new token (for a lost operator phone, or a second operator);
-with `--public` it prints the link and QR code too. A new phone joins with it. A phone
-already on the server opens the same link or scans the same code, and becomes an
-operator while keeping its channels.
+Nobody runs a new server until a device uses a one-time **operator token**.
+`operator-token` makes one and prints it; with `--public` it also prints a ready-made
+`deaddrop://` link holding the token and the fingerprint, and the same link as a QR code
+drawn in the terminal, to scan with the app. The first device to use it runs the server.
+The command is for a server that has been started: it refuses a `--db` that does not
+exist.
+
+Until it is used, the token is the credential for running the server, so it is shown
+only on a terminal:
+- A server that nobody runs yet, started in a terminal, makes a token itself and prints
+  it with the link and QR code.
+- Started with its output going anywhere else (under systemd or Docker, where the output
+  is a log that is kept), it makes no token. It prints the `operator-token` command to
+  run instead, at each start until a device runs the server.
+- A start never replaces a token that is waiting to be used, unless it shows a new one.
+
+`operator-token` also issues a token later, for a lost operator phone or a second
+operator, replacing any unused one. A new phone joins with it. A phone already on the
+server opens the same link or scans the same code, and becomes an operator while keeping
+its channels.
 `fingerprint` prints the fingerprint again.
 
 By default the server listens on this computer only. To be reachable, give it an address

@@ -4,7 +4,8 @@
 #   echo 'DEADDROP_PUBLIC=203.0.113.7:7443' > /etc/deaddrop.env
 #   install -m 644 deaddropd.service /etc/systemd/system/deaddropd.service
 #   systemctl enable --now deaddropd
-#   journalctl -u deaddropd        (the first start prints the operator's link and QR code)
+#   deaddropd operator-token --db /var/lib/deaddrop/deaddrop.db --public 203.0.113.7:7443
+#                                  (prints the operator's link and QR code; it is never in the journal)
 [Unit]
 Description=Decentralized Dead Drop server
 After=network-online.target

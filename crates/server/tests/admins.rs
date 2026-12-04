@@ -296,7 +296,7 @@ async fn a_database_from_before_admins_is_brought_up_to_date() {
         )
         .unwrap();
     }
-    let (state, _) = AppState::open(Store::open(&path).unwrap()).await.unwrap();
+    let state = AppState::open(Store::open(&path).unwrap()).await.unwrap();
     let found: (bool, i64) = state
         .store
         .run(|db| {

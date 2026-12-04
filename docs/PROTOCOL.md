@@ -88,9 +88,12 @@ after that the device proves itself by signing a challenge with its key (as Pock
 
 Methods can be combined (e.g. invite token *and* approval).
 
-**The operator.** On first start the server prints a one-time **operator token**. The first
-device to present it becomes an operator and manages the server from the app. A new token
-can be made at any time on the machine the server runs on (`deaddropd operator-token`),
+**The operator.** Nobody runs a new server until a one-time **operator token** is made on
+the machine it runs on (`deaddropd operator-token`). The first device to present it
+becomes an operator and manages the server from the app. The token is shown on the
+terminal of whoever made it and is never written to the server's log (changed 3 December
+2026: the first start used to print one, which a service's log then kept). A new token
+can be made at any time the same way,
 and the next device to use it becomes an operator too: a new device by registering with
 it, or a device already on the server by presenting it once signed in
 (`POST /v1/operator/claim`). The second keeps its identity, the channels it owns and its

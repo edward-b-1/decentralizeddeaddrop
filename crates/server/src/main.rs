@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,10 +14,14 @@ USAGE:
     deaddropd fingerprint [--db FILE] [--tls-cert FILE --tls-key FILE]
     deaddropd operator-token [--db FILE] [--public HOST:PORT]
 
-    serve            Run the server (the default).
+    serve            Run the server (the default). A server that nobody runs yet shows
+                     its first operator token when it is started in a terminal. When
+                     its output goes anywhere else (a service's log, a file) it shows
+                     none, and says to use operator-token.
     fingerprint      Print the server's fingerprint, which phones use to recognise it.
-    operator-token   Issue a new one-time operator token, replacing any unused one.
-                     The next device to use it becomes an operator: a new device by
+    operator-token   Issue a new one-time operator token, replacing any unused one,
+                     and print it here and nowhere else. The next device to use it
+                     becomes an operator: a new device by
                      joining with it, or one already on the server by opening the
                      same link or scanning the same code, which keeps its channels.
 
@@ -127,6 +132,15 @@ async fn main() -> ExitCode {
         };
     }
 
+    // A token is for a server that exists. Opening the database would make a new, empty
+    // one, with a key of its own, and print a link to a server that is not there. Run
+    // as root, it would also leave files the service's own user cannot open.
+    if args.command == "operator-token" && !args.db.exists() {
+        eprintln!("error: there is no database at {}", args.db.display());
+        eprintln!("Start the server once first, and give the --db it was started with.");
+        return ExitCode::FAILURE;
+    }
+
     let store = match Store::open(&args.db) {
         Ok(store) => store,
         Err(_) => {
@@ -163,7 +177,26 @@ async fn main() -> ExitCode {
             }
         }
     };
-    let Ok((state, operator_token)) = AppState::open(store).await else {
+    let Ok(state) = AppState::open(store).await else {
+        return ExitCode::FAILURE;
+    };
+    // Until it is used, an operator token is the credential for running this server. So
+    // a server nobody runs yet makes one only when it is started in a terminal, in front
+    // of the person setting it up. Under systemd or Docker this output is a log that is
+    // kept, and a token made here would sit in it.
+    let watched = std::io::stdout().is_terminal();
+    let asked = state
+        .store
+        .run(move |db| {
+            if watched {
+                let token = state::first_operator_token(db)?;
+                Ok((token.is_none(), token))
+            } else {
+                Ok((state::has_operator(db)?, None))
+            }
+        })
+        .await;
+    let Ok((has_operator, operator_token)) = asked else {
         return ExitCode::FAILURE;
     };
 
@@ -174,7 +207,9 @@ async fn main() -> ExitCode {
     if let Some(token) = &operator_token {
         print_operator_token(token);
     }
-    if let (Some(identity), Some(public)) = (&identity, &args.public) {
+    if !has_operator && operator_token.is_none() {
+        print_how_to_make_a_token(&args);
+    } else if let (Some(identity), Some(public)) = (&identity, &args.public) {
         print_link(public, &identity.fingerprint, operator_token.as_deref());
     }
     deaddropd::spawn_sweeper(state.clone(), Duration::from_secs(30));
@@ -249,4 +284,22 @@ fn print_link(public: &str, fingerprint: &str, operator_token: Option<&str>) {
 fn print_operator_token(token: &str) {
     println!("Operator token (shown once; the first device to use it runs this server):");
     println!("    {token}");
+}
+
+/// What a server that nobody runs yet says when its output is not a terminal: how to
+/// make the operator token, with the options this server was started with.
+fn print_how_to_make_a_token(args: &Args) {
+    let mut command = format!("deaddropd operator-token --db {}", args.db.display());
+    if !args.no_tls {
+        if let Some(public) = &args.public {
+            command.push_str(&format!(" --public {public}"));
+        }
+        if let (Some(certificate), Some(key)) = (&args.tls_cert, &args.tls_key) {
+            command.push_str(&format!(" --tls-cert {} --tls-key {}", certificate.display(), key.display()));
+        }
+    }
+    println!("Nobody runs this server yet. The operator token is not written here, because this");
+    println!("output is not a terminal and may be kept as a log. To make the token, run this in a");
+    println!("terminal on this machine (docs/DEPLOYMENT.md has it for Docker and for systemd):");
+    println!("    {command}");
 }
