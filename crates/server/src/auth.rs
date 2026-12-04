@@ -333,29 +333,23 @@ pub async fn me(State(state): State<AppState>, auth: Auth) -> ApiResult<Json<Val
     Ok(Json(reply))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 pub struct Deleting {
     /// A signed `records::Leave` for each channel the device is in and does not own.
-    #[serde(default)]
     leaves: Vec<Signed>,
     /// A signed `records::Closed` for each channel the device owns.
-    #[serde(default)]
     closed: Vec<Signed>,
 }
 
 /// `DELETE /v1/devices/me`: delete this device and everything tied to it. Channels it
 /// owns go with it, since nobody else could ever sign for them.
 ///
-/// The body, if there is one, is `{"leaves": [...], "closed": [...]}`: the device's
-/// signed word that it is leaving each channel it is in, and that each channel it owns
-/// is deleted. The first are kept for those channels' owners and the second for its own
-/// channels' members, whose phones would otherwise have only this server's word.
+/// The body is `{"leaves": [...], "closed": [...]}`: the device's signed word that it is
+/// leaving each channel it is in, and that each channel it owns is deleted. The first
+/// are kept for those channels' owners and the second for its own channels' members,
+/// whose phones would otherwise have only this server's word.
 pub async fn delete_me(State(state): State<AppState>, auth: Auth, body: Bytes) -> ApiResult<StatusCode> {
-    let deleting: Deleting = if body.is_empty() {
-        Deleting::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|_| ApiError::bad("leaves are not valid"))?
-    };
+    let deleting: Deleting = serde_json::from_slice(&body).map_err(|_| ApiError::bad("leaves are not valid"))?;
     let now = state.clock.now();
     let affected =
         state.store.run(move |db| delete_device(db, &auth.device, &deleting.leaves, &deleting.closed, now)).await?;

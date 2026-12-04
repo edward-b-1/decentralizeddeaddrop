@@ -123,11 +123,6 @@ fn load_as_manager(db: &Connection, channel: &str, device: &str) -> ApiResult<Ch
     if found.record.manages(device) && store::is_member(db, channel, device)? { Ok(found) } else { Err(NOT_MANAGER) }
 }
 
-/// The device whose phone is shown, and checks, a request made with a given invite.
-fn maker_or_owner<'a>(maker: &'a Option<String>, owner: &'a str) -> &'a str {
-    maker.as_deref().unwrap_or(owner)
-}
-
 fn owner_key(db: &Connection, owner: &str) -> ApiResult<Vec<u8>> {
     store::signing_key(db, owner)?.ok_or(ApiError::internal())
 }
@@ -355,13 +350,13 @@ pub async fn update(
             match &body.roster {
                 Some(roster) => affected.extend(store_roster(&tx, &channel, &auth.device, roster, now)?),
                 None => {
-                    let (roster, signature, signer): (String, String, Option<Vec<u8>>) = tx.query_row(
+                    let (roster, signature, signer): (String, String, Vec<u8>) = tx.query_row(
                         "SELECT roster, roster_sig, roster_key FROM channels WHERE id = ?1",
                         [&channel],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )?;
                     let in_force = Signed { record: roster, signature };
-                    if open_roster(&record, signer.as_deref().unwrap_or(&key), &in_force).is_err() {
+                    if open_roster(&record, &signer, &in_force).is_err() {
                         return Err(ApiError::conflict(
                             "the member list in force would not stand under that record: send a new one with it",
                         ));
@@ -395,9 +390,7 @@ pub struct Closing {
 ///
 /// The body is `{"closed": ...}`, the owner's signed [`deaddrop_core::records::Closed`].
 /// It is all that is kept of the channel, for each member's phone to check before it
-/// gives up the channel's keys. Versions up to 0.1.1 send no body: the members' phones
-/// then have only this server's word that the channel is gone, and keep it until the
-/// person holding the phone removes it.
+/// gives up the channel's keys.
 pub async fn destroy(
     State(state): State<AppState>,
     auth: Auth,
@@ -405,21 +398,19 @@ pub async fn destroy(
     body: Bytes,
 ) -> ApiResult<StatusCode> {
     const BAD_CLOSED: ApiError = ApiError::bad("closed is not valid or not signed by the channel owner");
-    let closing: Option<Closing> =
-        if body.is_empty() { None } else { Some(serde_json::from_slice(&body).map_err(|_| BAD_CLOSED)?) };
     let now = state.clock.now();
     let members = state
         .store
         .run(move |db| {
             load_as_owner(db, &channel, &auth.device)?;
             let key = owner_key(db, &auth.device)?;
-            let closed = closing.as_ref().map(|closing| &closing.closed);
-            if closed.is_some_and(|closed| !store::is_closure(&channel, &key, closed)) {
+            let closing: Closing = serde_json::from_slice(&body).map_err(|_| BAD_CLOSED)?;
+            if !store::is_closure(&channel, &key, &closing.closed) {
                 return Err(BAD_CLOSED);
             }
             let members = store::member_devices(db, &channel)?;
             let tx = db.transaction()?;
-            store::close_channel(&tx, &channel, &key, closed, now)?;
+            store::close_channel(&tx, &channel, &key, Some(&closing.closed), now)?;
             tx.execute("DELETE FROM channels WHERE id = ?1", [&channel])?;
             tx.execute("DELETE FROM tokens WHERE scope = ?1", [&channel])?;
             tx.commit()?;
@@ -482,23 +473,27 @@ pub async fn ask(
             // An unknown channel and a bad invite look the same from outside.
             const REFUSED: ApiError = ApiError::forbidden("invite not accepted");
             let tx = db.transaction()?;
-            let owner: Option<String> =
-                tx.query_row("SELECT owner FROM channels WHERE id = ?1", [&channel], |row| row.get(0)).optional()?;
-            let Some(owner) = owner else { return Err(REFUSED) };
+            let exists: bool =
+                tx.query_row("SELECT EXISTS (SELECT 1 FROM channels WHERE id = ?1)", [&channel], |row| row.get(0))?;
+            if !exists {
+                return Err(REFUSED);
+            }
             if store::is_member(&tx, &channel, &auth.device)? {
                 return Err(ApiError::conflict("already a member"));
             }
+            // The device whose phone is shown, and checks, a request made with this invite.
             let maker = store::token_maker(&tx, &body.token)?;
             if !store::consume_token(&tx, &channel, &body.token, now)? {
                 return Err(REFUSED);
             }
+            let Some(maker) = maker else { return Err(REFUSED) };
             tx.execute(
                 "INSERT INTO join_requests (channel, device, name, stamp, maker) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (channel, device) DO UPDATE SET name = ?3, stamp = ?4, maker = ?5",
                 params![channel, auth.device, body.name, body.stamp, maker],
             )?;
             tx.commit()?;
-            Ok(maker_or_owner(&maker, &owner).to_owned())
+            Ok(maker)
         })
         .await?;
     state.wake(&inviter, Wake::Changed);
@@ -516,14 +511,14 @@ pub async fn requests(
     let requests = state
         .store
         .run(move |db| {
-            let current = load_as_manager(db, &channel, &auth.device)?;
+            load_as_manager(db, &channel, &auth.device)?;
             let mut query = db.prepare(
                 "SELECT d.id, r.name, d.signing_key, d.agreement_key, d.agreement_sig, r.stamp
                  FROM join_requests r JOIN devices d ON d.id = r.device
-                 WHERE r.channel = ?1 AND COALESCE(r.maker, ?2) = ?3 ORDER BY d.id",
+                 WHERE r.channel = ?1 AND r.maker = ?2 ORDER BY d.id",
             )?;
             let rows = query
-                .query_map([&channel, &current.owner, &auth.device], |row| {
+                .query_map([&channel, &auth.device], |row| {
                     Ok(json!({
                         "device_id": row.get::<_, String>(0)?,
                         "name": row.get::<_, String>(1)?,
@@ -554,7 +549,7 @@ pub async fn decline(
             let current = load_as_manager(db, &channel, &auth.device)?;
             Ok(db.execute(
                 "DELETE FROM join_requests
-                 WHERE channel = ?1 AND device = ?2 AND (?3 = ?4 OR COALESCE(maker, ?4) = ?3)",
+                 WHERE channel = ?1 AND device = ?2 AND (?3 = ?4 OR maker = ?3)",
                 [&channel, &device, &auth.device, &current.owner],
             )?)
         })
@@ -702,7 +697,7 @@ pub async fn members(State(state): State<AppState>, auth: Auth, Path(channel): P
             }
             let current = load(db, &channel)?;
             let owner_key = owner_key(db, &current.owner)?;
-            let (roster, roster_sig, roster_key): (String, String, Option<Vec<u8>>) =
+            let (roster, roster_sig, roster_key): (String, String, Vec<u8>) =
                 db.query_row("SELECT roster, roster_sig, roster_key FROM channels WHERE id = ?1", [&channel], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })?;
@@ -749,7 +744,7 @@ pub async fn members(State(state): State<AppState>, auth: Auth, Path(channel): P
                 "channel": current.signed,
                 "owner_key": b64(&owner_key),
                 "roster": { "record": roster, "signature": roster_sig },
-                "roster_key": b64(roster_key.as_deref().unwrap_or(&owner_key)),
+                "roster_key": b64(&roster_key),
                 "left": gone,
                 "leaves": leaves,
                 "keys": keys,
@@ -768,8 +763,6 @@ pub struct Leaving {
 /// The body is `{"leave": ...}`, the leaver's signed [`deaddrop_core::records::Leave`].
 /// The owner's phone, or an admin's, checks it and then signs a roster without them (an
 /// admin who leaves waits for the owner's: nobody else can take an admin off the list).
-/// Versions up to 0.1.1 send no body: their leaving is then only this server's word, and
-/// it is for the channel's owner and admins to decide whether to drop them.
 pub async fn leave(
     State(state): State<AppState>,
     auth: Auth,
@@ -777,8 +770,6 @@ pub async fn leave(
     body: Bytes,
 ) -> ApiResult<StatusCode> {
     const BAD_LEAVE: ApiError = ApiError::bad("leave is not valid or not signed by this device");
-    let leaving: Option<Leaving> =
-        if body.is_empty() { None } else { Some(serde_json::from_slice(&body).map_err(|_| BAD_LEAVE)?) };
     let remaining = state
         .store
         .run(move |db| {
@@ -789,12 +780,11 @@ pub async fn leave(
             if current.owner == auth.device {
                 return Err(ApiError::conflict("the owner cannot leave; delete the channel instead"));
             }
+            let leaving: Leaving = serde_json::from_slice(&body).map_err(|_| BAD_LEAVE)?;
             let tx = db.transaction()?;
-            if let Some(leaving) = &leaving {
-                let key = store::signing_key(&tx, &auth.device)?.ok_or(ApiError::internal())?;
-                if !store::keep_leave(&tx, &channel, &auth.device, &key, &leaving.leave)? {
-                    return Err(BAD_LEAVE);
-                }
+            let key = store::signing_key(&tx, &auth.device)?.ok_or(ApiError::internal())?;
+            if !store::keep_leave(&tx, &channel, &auth.device, &key, &leaving.leave)? {
+                return Err(BAD_LEAVE);
             }
             tx.execute("UPDATE members SET gone = 1 WHERE channel = ?1 AND device = ?2", [&channel, &auth.device])?;
             store::drop_pending(&tx, &channel, &auth.device)?;

@@ -115,7 +115,8 @@ async fn a_removed_member_gets_nothing_more_and_does_not_hold_messages_back() {
 async fn leaving_stops_delivery_both_ways() {
     let Trio { server, a, b, c, channel } = trio(3600).await;
     server.send(&a, &channel, "before").await;
-    let (status, _) = server.as_phone(&c, DELETE, &format!("/v1/channels/{channel}/members/me"), None).await;
+    let path = format!("/v1/channels/{channel}/members/me");
+    let (status, _) = server.as_phone(&c, DELETE, &path, Some(leaving(&c, &channel))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(server.queue(&c).await.is_empty());
     assert_eq!(server.send(&c, &channel, "from outside").await.0, StatusCode::NOT_FOUND);
@@ -128,7 +129,7 @@ async fn a_deleted_device_does_not_hold_messages_back() {
     let Trio { server, a, b, c, channel } = trio(3600).await;
     server.send(&a, &channel, "hello").await;
     server.collect(&b).await;
-    assert_eq!(server.as_phone(&c, DELETE, "/v1/devices/me", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(server.as_phone(&c, DELETE, "/v1/devices/me", Some(nothing_signed())).await.0, StatusCode::NO_CONTENT);
     assert_eq!((server.rows("messages").await, server.rows("pending").await), (0, 0));
 }
 
@@ -183,7 +184,8 @@ async fn a_message_with_nobody_to_receive_it_is_never_stored() {
 async fn deleting_a_channel_wipes_its_queue() {
     let Trio { server, a, b, channel, .. } = trio(3600).await;
     server.send(&a, &channel, "hello").await;
-    assert_eq!(server.as_phone(&a, DELETE, &format!("/v1/channels/{channel}"), None).await.0, StatusCode::NO_CONTENT);
+    let path = format!("/v1/channels/{channel}");
+    assert_eq!(server.as_phone(&a, DELETE, &path, Some(closing(&a, &channel))).await.0, StatusCode::NO_CONTENT);
     assert_eq!((server.rows("messages").await, server.rows("pending").await), (0, 0));
     assert!(server.queue(&b).await.is_empty());
 }

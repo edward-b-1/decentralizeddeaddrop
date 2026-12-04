@@ -73,7 +73,6 @@ pub struct Channel {
     pub roster_version: u64,
     /// The members the owner has made admins: with the owner, the only ones whose
     /// signature on the member list counts.
-    #[serde(default)]
     pub admins: Vec<String>,
     /// Everyone in the signed roster.
     pub members: Vec<RosterMember>,
@@ -84,30 +83,25 @@ pub struct Channel {
     pub left: Vec<String>,
     /// Those who have left by their own signed word, which this device has checked.
     /// The owner's phone signs a roster without them the next time it is in touch.
-    #[serde(default)]
     pub confirmed: Vec<String>,
     /// Those whose device the server no longer has (they took the server off their
     /// phone, or its operator removed them, or the server is hiding them).
-    #[serde(default)]
     pub missing: Vec<String>,
     /// The server no longer shows this device the channel, and has shown nothing signed
     /// by the owner to say why (a roster without this device, or the owner's word that
     /// the channel is deleted). That is only the server's word, so the channel and its
     /// keys are kept, for the person holding the phone to remove or not. Nothing can be
     /// sent or received meanwhile. If the server shows the channel again, it carries on.
-    #[serde(default)]
     pub unlisted: bool,
     /// Members whose messaging keys, as the server gives them, do not check out: they
     /// are not the keys this device first saw for that member, or are not signed by
     /// that member's device, or cannot be read. Nothing is sent to them, and nothing
     /// they send can be opened. The rest of the channel carries on.
-    #[serde(default)]
     pub distrusted: Vec<String>,
     /// Why the server's latest account of this channel was not believed, the last time
     /// this device looked: a member list not signed by the owner, say, or an older one
     /// than it has seen. Everything else here is then what was last verified, and is
     /// what goes on being used. `None` once the channel passes its checks again.
-    #[serde(default)]
     pub trouble: Option<String>,
 }
 
@@ -196,7 +190,6 @@ struct Asked {
     owner: String,
     /// Why the channel was not believed when the owner let this device in, if it was
     /// not. It is then not taken up, and is looked at again with each sync.
-    #[serde(default)]
     trouble: Option<String>,
 }
 
@@ -239,9 +232,7 @@ struct Outgoing {
     /// One member (a key hand-over) or everyone (a message).
     to: Option<String>,
     body: String,
-    /// The ID [`Account::send`] gave it, if it is a message the app sent. Absent from
-    /// state saved by versions up to 0.1.1.
-    #[serde(default)]
+    /// The ID [`Account::send`] gave it, if it is a message the app sent.
     id: Option<String>,
 }
 
@@ -318,9 +309,8 @@ pub struct Account {
     inbox: VecDeque<Kept>,
     /// When each (channel, member) was last asked to hand their keys over again.
     asked_keys: HashMap<(String, String), i64>,
-    /// When the fallback prekey the server holds for this device was made. Zero in
-    /// state saved by versions up to 0.1.2, which never replaced it: it is replaced at
-    /// the next sync.
+    /// When the fallback prekey the server holds for this device was made. Zero until
+    /// this device's keys have been published.
     fallback_made: i64,
     /// A new fallback prekey the server has not yet been seen to take. It is offered
     /// again until it has, and no other is made meanwhile. Making one destroys the one
@@ -335,28 +325,18 @@ struct Saved {
     device: String,
     server_id: String,
     operator: bool,
-    #[serde(default)]
     admin: bool,
-    #[serde(default)]
     may_create: bool,
     keys_published: bool,
     messenger: String,
     channels: Vec<Channel>,
     asked: Vec<Asked>,
     outbox: Vec<Outgoing>,
-    // Absent from state saved by versions up to 0.1.1.
-    #[serde(default)]
     inbox: Vec<Kept>,
-    #[serde(default)]
     invites: Vec<Invite>,
-    #[serde(default)]
     drafts: Vec<Draft>,
-    #[serde(default)]
     failed: Vec<NotSent>,
-    // Absent from state saved by versions up to 0.1.2.
-    #[serde(default)]
     fallback_made: i64,
-    #[serde(default)]
     fallback_waiting: Option<SignedKey>,
 }
 
@@ -1539,36 +1519,18 @@ impl Account {
     /// device.
     ///
     /// Whether the roster's signer is an admin is settled by the owner's channel record
-    /// that comes with the proof, which must be no older than the one held. A proof from
-    /// before there were admins has neither that nor the signer's key: its roster must
-    /// then be the owner's own.
+    /// that comes with the proof, which must be no older than the one held.
     fn removal_proved(&self, held: &Channel, proof: &Value) -> bool {
         let Some(key) = proof["owner_key"].as_str().and_then(unb64) else { return false };
         if let Ok(closed) = serde_json::from_value::<Signed>(proof["closed"].clone()) {
             return open_closed(&held.id, &held.owner, &key, &closed).is_ok();
         }
         let Ok(roster) = serde_json::from_value::<Signed>(proof["roster"].clone()) else { return false };
-        let record = if proof["channel"].is_null() {
-            if keys::device_id(&key) != held.owner {
-                return false;
-            }
-            ChannelRecord {
-                v: 1,
-                id: held.id.clone(),
-                name: held.name.clone(),
-                owner: held.owner.clone(),
-                max_age: held.max_age,
-                version: held.record_version,
-                issued: 0,
-                admins: Vec::new(),
-            }
-        } else {
-            match checked_record(proof, &held.id, &held.owner) {
-                Ok((record, _)) if record.version >= held.record_version => record,
-                _ => return false,
-            }
+        let record = match checked_record(proof, &held.id, &held.owner) {
+            Ok((record, _)) if record.version >= held.record_version => record,
+            _ => return false,
         };
-        let signer = proof["roster_key"].as_str().and_then(unb64).unwrap_or(key);
+        let Some(signer) = proof["roster_key"].as_str().and_then(unb64) else { return false };
         open_removal(&record, &self.device, held.roster_version, &signer, &roster).is_ok()
     }
 

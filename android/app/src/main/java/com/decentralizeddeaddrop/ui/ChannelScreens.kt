@@ -412,7 +412,7 @@ fun ChannelDetailsScreen(channel: ChannelUi, server: ServerUi?, back: () -> Unit
                 Modifier.padding(top = 8.dp),
             )
             Note(
-                "That happens when the owner deleted the channel with an older version of the app, when the owner's phone was taken off the server, or when this phone was away for more than a month. It can also mean the server is at fault.",
+                "That happens when the owner's phone was removed from the server by whoever runs it, or when this phone was away for more than a month. It can also mean the server is at fault.",
             )
             Note("Nothing can be sent or received here. This phone keeps the channel and its history until you remove it. If the server shows the channel again, it carries on as before.")
             Heading("This channel")

@@ -58,8 +58,8 @@ CREATE TABLE IF NOT EXISTS prekeys (
 );
 
 -- Invite tokens. scope is 'server' (a way in to the server) or a channel ID. maker is
--- the device that made a channel's invite (null: the channel's owner), whose phone is
--- the only one that can check a request to join made with it.
+-- the device that made a channel's invite, whose phone is the only one that can check a
+-- request to join made with it (null for an invite to the server).
 CREATE TABLE IF NOT EXISTS tokens (
     hash      BLOB PRIMARY KEY,
     scope     TEXT NOT NULL,
@@ -78,9 +78,9 @@ CREATE TABLE IF NOT EXISTS channels (
     roster         TEXT NOT NULL,
     roster_sig     TEXT NOT NULL,
     roster_version INTEGER NOT NULL,
-    -- The signing key of whoever signed the roster: the owner or an admin (null: the
-    -- owner). Kept here because an admin's device may be gone while their list stands.
-    roster_key     BLOB
+    -- The signing key of whoever signed the roster: the owner or an admin. Kept here
+    -- because an admin's device may be gone while their list stands.
+    roster_key     BLOB NOT NULL
 ) WITHOUT ROWID;
 
 -- Who messages are delivered to: the devices in the current roster, less any that have
@@ -115,8 +115,8 @@ CREATE TABLE IF NOT EXISTS leaves (
 -- rosters kept here for it, so none outlives it.
 --
 -- A roster may be signed by an admin, so with one go the signer's key and the owner's
--- channel record that names the admins (all null for a roster from before admins, which
--- the owner signed).
+-- channel record that names the admins. All three are null for the owner's word that
+-- the channel is deleted, which needs neither.
 CREATE TABLE IF NOT EXISTS removals (
     channel        TEXT NOT NULL,
     device         TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -134,14 +134,14 @@ CREATE INDEX IF NOT EXISTS removals_by_device ON removals(device);
 
 -- stamp: what the asker's phone made with the secret in its invite (keys::join_stamp),
 -- for the phone that made the invite to check. This server never has the secret and
--- cannot check it. maker: the device that made the invite (null: the channel's owner),
--- which is the only one shown the request.
+-- cannot check it. maker: the device that made the invite, which is the only one shown
+-- the request.
 CREATE TABLE IF NOT EXISTS join_requests (
     channel TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
     device  TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
     name    TEXT NOT NULL,
-    stamp   TEXT NOT NULL DEFAULT '',
-    maker   TEXT,
+    stamp   TEXT NOT NULL,
+    maker   TEXT NOT NULL,
     PRIMARY KEY (channel, device)
 ) WITHOUT ROWID;
 
@@ -189,28 +189,6 @@ impl Store {
         // Overwrite deleted rows with zeros instead of only unlinking them.
         conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
         conn.execute_batch(SCHEMA)?;
-        // Columns a database made by an earlier version lacks. Requests to join from
-        // before they carried a stamp have none, and the owner's phone will decline them.
-        // The rest are about server admins and channel admins, which did not exist.
-        for (table, column, kind) in [
-            ("join_requests", "stamp", "TEXT NOT NULL DEFAULT ''"),
-            ("join_requests", "maker", "TEXT"),
-            ("devices", "admin", "INTEGER NOT NULL DEFAULT 0"),
-            ("tokens", "maker", "TEXT"),
-            ("channels", "roster_key", "BLOB"),
-            ("removals", "signer_key", "BLOB"),
-            ("removals", "channel_record", "TEXT"),
-            ("removals", "channel_sig", "TEXT"),
-        ] {
-            let present: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
-                [table, column],
-                |row| row.get(0),
-            )?;
-            if !present {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
-            }
-        }
         Ok(Store { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -266,7 +244,6 @@ pub struct Settings {
     pub password_hash: Option<String>,
     /// Any device on the server may create channels. Otherwise only its operators and
     /// the server admins they appoint may.
-    #[serde(default)]
     pub anyone_creates: bool,
 }
 

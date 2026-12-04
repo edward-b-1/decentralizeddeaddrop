@@ -78,9 +78,7 @@ pub struct ChannelRecord {
     pub issued: i64,
     /// Device IDs of the members the owner has made admins: besides the owner, the only
     /// devices whose signature on a member list counts. Because this record is signed by
-    /// the owner alone, nobody else can make an admin. Absent (nobody) in records signed
-    /// by versions up to 0.1.1.
-    #[serde(default)]
+    /// the owner alone, nobody else can make an admin.
     pub admins: Vec<String>,
 }
 
@@ -106,8 +104,6 @@ pub struct RosterMember {
     pub name: String,
     /// The version of the roster that let this member in. A [`Leave`] they signed
     /// before that belongs to an earlier time in the channel and no longer counts.
-    /// Absent (0) in rosters signed by versions up to 0.1.1.
-    #[serde(default)]
     pub since: u64,
 }
 
@@ -121,9 +117,7 @@ pub struct Roster {
     pub version: u64,
     pub members: Vec<RosterMember>,
     pub issued: i64,
-    /// Device ID of whoever signed this list. Absent (empty) in rosters signed by versions
-    /// up to 0.1.1, which only the owner could sign.
-    #[serde(default)]
+    /// Device ID of whoever signed this list.
     pub by: String,
 }
 
@@ -148,10 +142,9 @@ pub fn open_roster(record: &ChannelRecord, signer_key_der: &[u8], signed: &Signe
         return Err(RecordError::BadSignature);
     }
     let roster: Roster = signed.open(signer_key_der)?;
-    let named = if roster.by.is_empty() { record.owner.as_str() } else { roster.by.as_str() };
     let lists = |device: &str| roster.members.iter().any(|member| member.device == device);
     let stands = roster.channel == record.id
-        && named == signer
+        && roster.by == signer
         && lists(&record.owner)
         && record.admins.iter().all(|admin| lists(admin));
     if stands { Ok(roster) } else { Err(RecordError::BadSignature) }

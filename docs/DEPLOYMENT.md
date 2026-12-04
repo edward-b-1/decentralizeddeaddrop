@@ -125,7 +125,11 @@ cd decentralizeddeaddrop && git pull
 cd deploy && docker compose up -d --build
 ```
 
-The data folder is kept, so phones notice nothing but a few seconds' reconnection.
+The data folder is kept, and phones usually notice nothing but a few seconds'
+reconnection. Nothing is kept in the code to read what earlier versions stored, though,
+on the server or on phones: a change that needs channels made again, or phones set up
+again, says so where it is made. Read what has changed before updating a server people
+rely on.
 
 ## What the server knows and logs
 

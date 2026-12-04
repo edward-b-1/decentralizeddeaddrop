@@ -259,8 +259,7 @@ accept an older one.
   exists) is shown and is never signed for. Phones stop sending to such a member, which
   costs nothing: a server could withhold delivery anyway. The member stays in the roster
   until the owner or an admin removes them by hand, and is back as they were if the
-  server's story changes. A phone from version 0.1.1 or earlier signs no leave, so its leaving is of
-  this kind.
+  server's story changes.
 - Each roster entry records the roster version that let that member in. A leave signed
   before then is ignored, so a server cannot keep the leave of someone who left and came
   back and play it again.
@@ -285,9 +284,8 @@ accept an older one.
 - A channel the server simply stops showing a phone, with no such proof, is kept on that
   phone, keys and history, marked as no longer on the server. Nothing can be sent or
   received there. It carries on if the server shows it again, and it is for the person
-  holding the phone to remove it. This is what a phone sees when the owner deleted the
-  channel with version 0.1.1 or earlier, when the operator removed the owner's device,
-  or when the phone was away for longer than the proof was kept.
+  holding the phone to remove it. This is what a phone sees when the operator removed
+  the owner's device, or when the phone was away for longer than the proof was kept.
 - An owner taking a server off their phone signs a closed record for each channel they
   own, for the same reason a member signs leaves.
 - **A check that fails costs only what it is about.** If a channel's record or roster

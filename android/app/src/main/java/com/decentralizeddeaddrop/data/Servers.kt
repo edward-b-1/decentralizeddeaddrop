@@ -211,7 +211,6 @@ object Servers {
     @Volatile var open: String? = null
 
     private fun stateFile(slot: Int) = "server-$slot.state"
-    private fun historyFile(slot: Int) = "server-$slot.history"
 
     fun start(context: Context) {
         if (::vault.isInitialized) return
@@ -227,9 +226,8 @@ object Servers {
                 val store = Store(slot)
                 val session = runCatching { Session.restore(state, keys, store) }.getOrNull() ?: continue
                 val entry = Entry(slot, saved.getString("label"), keys, session, store)
-                saved.optJSONArray("verified")?.let { list ->
-                    for (at in 0 until list.length()) entry.verified += list.getString(at)
-                }
+                val verified = saved.getJSONArray("verified")
+                for (at in 0 until verified.length()) entry.verified += verified.getString(at)
                 loadHistory(entry)
                 entries[slot] = entry
                 listen(entry)
@@ -340,10 +338,6 @@ object Servers {
     }
 
     private fun loadHistory(entry: Entry) {
-        // Versions up to 0.1.0 kept a server's whole history in one file: take it in, once.
-        vault.read(historyFile(entry.slot))?.let { old ->
-            if (runCatching { db.takeOld(entry.slot, JSONObject(String(old))) }.isSuccess) vault.delete(historyFile(entry.slot))
-        }
         for ((channel, unread) in db.channels(entry.slot)) {
             entry.history[channel] = History(unread).also { read(entry.slot, channel, it) }
         }
@@ -611,7 +605,6 @@ object Servers {
         entry.store.closed = true
         entry.keys.destroy()
         vault.delete(stateFile(slot))
-        vault.delete(historyFile(slot))
         db.forgetServer(slot)
         saveRegistry()
         publish()

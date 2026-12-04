@@ -15,6 +15,15 @@ that they are not reopened by accident. Started 27 November 2026.
       per-server file taken in on first start. Tried on the emulator, including the
       upgrade from 0.1.0. Released in version 0.1.1.
 
+## The next release
+
+- [ ] **It does not read what 0.1.2 saved** (4 December 2026: nothing is kept in the code
+      for older versions, see Decisions). A phone updating to it has to have the app's
+      storage cleared and be set up again as a new device, and a channel made with 0.1.1
+      or earlier has to be made again. The download page says "Installing a new version
+      over the old one keeps your servers, keys and messages": that sentence has to
+      change when this is released.
+
 ## Trying it for real
 
 Versions 0.1.0 and 0.1.1 have run on one real phone, as the operator of a real server
@@ -94,3 +103,7 @@ Not started. `docs/PLAY_STORE.md` has the detail.
   November 2026).
 - **Licence: PolyForm Noncommercial 1.0.0** (27 November 2026). "Source available", not
   "open source".
+- **Nothing for older versions** (28 November and 4 December 2026). There is one
+  deployment. A change may stop an older app, an older server's database or a phone's
+  saved state from working, and says so. No code is kept to read old formats or to
+  answer old apps.

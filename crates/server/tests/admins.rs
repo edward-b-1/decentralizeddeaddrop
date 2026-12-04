@@ -9,7 +9,6 @@ use common::*;
 use deaddrop_core::encoding::{b64, unb64};
 use deaddrop_core::records::{ChannelRecord, Roster, Signed, open_removal, open_roster};
 use deaddrop_core::soft::SoftDevice;
-use deaddropd::{AppState, Store};
 use serde_json::json;
 
 /// Makes `phone` a server admin, or takes that away, as the operator.
@@ -262,58 +261,13 @@ async fn an_admin_who_leaves_is_one_no_longer() {
     let (owner, admin, member) = (server.phone().await, server.phone().await, server.phone().await);
     let channel = channel_with_admin(&server, &owner, &admin, &member).await;
     let path = format!("/v1/channels/{channel}/members/me");
-    assert_eq!(server.as_phone(&admin, DELETE, &path, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(server.as_phone(&admin, DELETE, &path, Some(leaving(&admin, &channel))).await.0, StatusCode::NO_CONTENT);
     let all = [(&owner, "Owner"), (&admin, "Admin"), (&member, "Member")];
     assert_eq!(
         server.put_roster(&admin, &channel, &roster_by(&admin, &channel, 3, &all)).await.0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(asking(&server, &admin, &channel).await, Err(StatusCode::FORBIDDEN));
-}
-
-#[tokio::test]
-async fn a_database_from_before_admins_is_brought_up_to_date() {
-    let directory = std::env::temp_dir().join(format!("deaddrop-admins-test-{}", deaddrop_core::encoding::random_id()));
-    std::fs::create_dir(&directory).unwrap();
-    let path = directory.join("deaddrop.db");
-    {
-        // The tables as version 0.1.1 made them, with a device and a channel in them.
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(
-            "CREATE TABLE devices (id TEXT PRIMARY KEY, signing_key BLOB NOT NULL, agreement_key BLOB NOT NULL,
-                agreement_sig BLOB NOT NULL, status TEXT NOT NULL, operator INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
-             CREATE TABLE tokens (hash BLOB PRIMARY KEY, scope TEXT NOT NULL, uses_left INTEGER NOT NULL,
-                expires INTEGER NOT NULL) WITHOUT ROWID;
-             CREATE TABLE channels (id TEXT PRIMARY KEY, owner TEXT NOT NULL, record TEXT NOT NULL,
-                signature TEXT NOT NULL, version INTEGER NOT NULL, max_age INTEGER NOT NULL, roster TEXT NOT NULL,
-                roster_sig TEXT NOT NULL, roster_version INTEGER NOT NULL) WITHOUT ROWID;
-             CREATE TABLE removals (channel TEXT NOT NULL, device TEXT NOT NULL, owner_key BLOB NOT NULL,
-                closed INTEGER NOT NULL, record TEXT NOT NULL, signature TEXT NOT NULL, expires INTEGER NOT NULL,
-                PRIMARY KEY (channel, device)) WITHOUT ROWID;
-             CREATE TABLE join_requests (channel TEXT NOT NULL, device TEXT NOT NULL, name TEXT NOT NULL,
-                PRIMARY KEY (channel, device)) WITHOUT ROWID;
-             INSERT INTO devices VALUES ('aaaaaaaaaaaaaaaa', x'01', x'02', x'03', 'active', 1);",
-        )
-        .unwrap();
-    }
-    let state = AppState::open(Store::open(&path).unwrap()).await.unwrap();
-    let found: (bool, i64) = state
-        .store
-        .run(|db| {
-            let admin = db.query_row("SELECT admin FROM devices", [], |row| row.get(0))?;
-            let columns = db.query_row(
-                "SELECT count(*) FROM pragma_table_info('removals') WHERE name IN ('signer_key', 'channel_record', 'channel_sig')",
-                [],
-                |row| row.get(0),
-            )?;
-            db.execute_batch("SELECT maker FROM tokens; SELECT maker, stamp FROM join_requests; SELECT roster_key FROM channels;")?;
-            Ok((admin, columns))
-        })
-        .await
-        .unwrap();
-    assert_eq!(found, (false, 3));
-    drop(state);
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 /// A new operator token, as `deaddropd operator-token` makes on the machine.

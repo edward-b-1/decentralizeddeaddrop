@@ -9,7 +9,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use deaddrop_core::encoding::{b64, random_id};
 use deaddrop_core::keys;
-use deaddrop_core::records::{ChannelRecord, Roster, RosterMember};
+use deaddrop_core::records::{ChannelRecord, Closed, Leave, Roster, RosterMember};
 use deaddrop_core::soft::SoftDevice;
 use deaddropd::{AppState, Store};
 use serde_json::{Value, json};
@@ -292,6 +292,7 @@ pub fn channel_record(owner: &Phone, id: &str, max_age: u64, version: u64) -> Ch
     }
 }
 
+/// A member list that says its first member signed it: in these tests, the owner.
 pub fn roster(channel: &str, version: u64, members: &[(&Phone, &str)]) -> Roster {
     Roster {
         v: 1,
@@ -302,13 +303,30 @@ pub fn roster(channel: &str, version: u64, members: &[(&Phone, &str)]) -> Roster
             .map(|(phone, name)| RosterMember { device: phone.id.clone(), name: (*name).to_owned(), since: 0 })
             .collect(),
         issued: 1_800_000_000,
-        by: String::new(),
+        by: members.first().map(|(phone, _)| phone.id.clone()).unwrap_or_default(),
     }
 }
 
-/// A member list that says `signer` signed it, as lists do now.
+/// A member list that says `signer` signed it.
 pub fn roster_by(signer: &Phone, channel: &str, version: u64, members: &[(&Phone, &str)]) -> Roster {
     Roster { by: signer.id.clone(), ..roster(channel, version, members) }
+}
+
+/// What a phone sends to leave a channel: its signed word that it is leaving.
+pub fn leaving(phone: &Phone, channel: &str) -> Value {
+    let leave = Leave { v: 1, channel: channel.to_owned(), device: phone.id.clone(), roster: 2, issued: 1_800_000_000 };
+    json!({ "leave": phone.device.seal(&leave) })
+}
+
+/// What an owner's phone sends to delete a channel: its signed word that it is deleted.
+pub fn closing(owner: &Phone, channel: &str) -> Value {
+    let closed = Closed { v: 1, channel: channel.to_owned(), issued: 1_800_000_000 };
+    json!({ "closed": owner.device.seal(&closed) })
+}
+
+/// What a phone sends to delete its device when it has signed nothing on its way out.
+pub fn nothing_signed() -> Value {
+    json!({ "leaves": [], "closed": [] })
 }
 
 pub fn encoded(text: &str) -> String {

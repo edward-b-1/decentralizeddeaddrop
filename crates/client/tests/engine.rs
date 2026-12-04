@@ -441,12 +441,6 @@ fn a_message_is_in_the_saved_state_before_the_server_is_told_to_wipe_it() {
     ben.account = Account::from_bytes(on_disk).unwrap();
     assert_eq!(Person::texts(&ben.account.received()), ["Anna: one"]);
     assert_eq!(Person::texts(&ben.sync()), ["Anna: one"]);
-
-    // State saved by a version that did not keep opened messages still loads.
-    let mut old: serde_json::Value = serde_json::from_slice(&ben.stored).unwrap();
-    let fields = old.as_object_mut().unwrap();
-    assert!(fields.remove("inbox").is_some());
-    assert!(Account::from_bytes(old.to_string().as_bytes()).is_ok());
 }
 
 #[test]
@@ -674,22 +668,11 @@ fn a_fallback_prekey_is_replaced_when_it_is_a_week_old() {
     ben.sync();
     assert_eq!(server.prekeys(&device), (stock, second.clone()));
 
-    // State saved by version 0.1.2 has no date for the fallback, which that version
-    // never replaced. It is replaced at the first sync.
-    let mut old: serde_json::Value = serde_json::from_slice(&ben.stored).unwrap();
-    let fields = old.as_object_mut().unwrap();
-    assert!(fields.remove("fallback_made").is_some() && fields.remove("fallback_waiting").is_some());
-    ben.stored = serde_json::to_vec(&old).unwrap();
-    ben.restart();
-    ben.sync();
-    let (_, third) = server.prekeys(&device);
-    assert!(third.is_some() && third != second && third != first);
-
     // A server that has lost the fallback is given a new one, whatever its age.
     server.tamper(format!("DELETE FROM prekeys WHERE device = '{device}' AND fallback = 1"));
     ben.sync();
-    let (_, fourth) = server.prekeys(&device);
-    assert!(fourth.is_some() && fourth != third);
+    let (_, third) = server.prekeys(&device);
+    assert!(third.is_some() && third != second && third != first);
 }
 
 #[test]
@@ -1045,7 +1028,11 @@ fn only_a_device_holding_the_invite_is_let_in_and_under_the_name_it_asked_for() 
     assert!(matches!(refused, Err(ClientError::Refused { status: 404, .. })), "{refused:?}");
 
     // It makes a request up for Eve, and it gives Ben's request another name.
-    server.tamper(format!("INSERT INTO join_requests (channel, device, name, stamp) VALUES ('{id}', '{eve_id}', 'Ben', 'bm90IGEgc3RhbXA=')"));
+    let anna_id = anna.account.device().to_owned();
+    server.tamper(format!(
+        "INSERT INTO join_requests (channel, device, name, stamp, maker)
+         VALUES ('{id}', '{eve_id}', 'Ben', 'bm90IGEgc3RhbXA=', '{anna_id}')"
+    ));
     assert!(nobody(&mut anna));
     server.tamper("INSERT INTO join_requests SELECT * FROM asked; UPDATE join_requests SET name = 'Bob'".into());
     assert!(nobody(&mut anna), "the stamp is for the name Ben asked for");
@@ -1090,7 +1077,8 @@ fn an_invite_made_for_two_lets_two_in_and_no_more() {
     let refused = dan.account.ask_to_join(&dan.keys, &link, "Dan");
     assert!(matches!(refused, Err(ClientError::Refused { status: 403, .. })), "{refused:?}");
     server.tamper(
-        "INSERT INTO tokens (hash, scope, uses_left, expires) SELECT hash, scope, 1, expires FROM spent".into(),
+        "INSERT INTO tokens (hash, scope, uses_left, expires, maker) SELECT hash, scope, 1, expires, maker FROM spent"
+            .into(),
     );
     dan.account.ask_to_join(&dan.keys, &link, "Dan").unwrap();
     assert!(anna.account.join_requests(&anna.keys, &id).unwrap().is_empty());

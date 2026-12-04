@@ -206,7 +206,9 @@ async fn a_member_who_leaves_signs_for_it_and_whether_to_drop_them_is_the_owners
     assert_eq!(leave(member.device.seal(&leave_of(&owner, &channel))).await, StatusCode::BAD_REQUEST);
     assert_eq!(leave(member.device.seal(&leave_of(&member, &elsewhere))).await, StatusCode::BAD_REQUEST);
     assert_eq!(server.as_phone(&member, DELETE, &path, Some(json!({ "leave": 7 }))).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(server.rows("leaves").await, 0);
+    // And there has to be one: a request with nothing signed leaves the member where they are.
+    assert_eq!(server.as_phone(&member, DELETE, &path, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!((server.rows("leaves").await, server.rows("members").await), (0, 3));
 
     assert_eq!(leave(member.device.seal(&leave_of(&member, &channel))).await, StatusCode::NO_CONTENT);
     assert_eq!(server.as_phone(&member, DELETE, &path, None).await.0, StatusCode::NOT_FOUND);
@@ -240,19 +242,6 @@ async fn a_member_who_leaves_signs_for_it_and_whether_to_drop_them_is_the_owners
 }
 
 #[tokio::test]
-async fn a_phone_from_before_signed_leaves_can_still_leave() {
-    let server = Server::new().await;
-    let (owner, member) = (server.phone().await, server.phone().await);
-    let channel = server.channel_with(&owner, 3600, &[(&member, "Member")]).await;
-
-    // Versions up to 0.1.1 send nothing with the request.
-    let path = format!("/v1/channels/{channel}/members/me");
-    assert_eq!(server.as_phone(&member, DELETE, &path, None).await.0, StatusCode::NO_CONTENT);
-    let (_, view) = server.as_phone(&owner, GET, &format!("/v1/channels/{channel}/members"), None).await;
-    assert_eq!((&view["left"], &view["leaves"]), (&json!([member.id]), &json!([])));
-}
-
-#[tokio::test]
 async fn a_device_that_deletes_itself_leaves_its_signed_word_behind() {
     let server = Server::new().await;
     let (owner, member) = (server.phone().await, server.phone().await);
@@ -264,7 +253,7 @@ async fn a_device_that_deletes_itself_leaves_its_signed_word_behind() {
         // Not kept: a channel it is not in, and one signed by somebody else.
         member.device.seal(&leave_of(&member, &elsewhere)),
         owner.device.seal(&leave_of(&member, &channel)),
-    ] });
+    ], "closed": [] });
     assert_eq!(server.as_phone(&member, DELETE, "/v1/devices/me", Some(leaves)).await.0, StatusCode::NO_CONTENT);
     assert_eq!(server.rows("leaves").await, 1);
 
@@ -305,8 +294,14 @@ async fn only_the_owner_changes_or_deletes_a_channel() {
     let signed: Signed = serde_json::from_value(shown["channel"].clone()).unwrap();
     assert_eq!(signed.open::<ChannelRecord>(&owner.device.signing_key_der()).unwrap().max_age, 600);
 
-    assert_eq!(server.as_phone(&member, DELETE, &path, None).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(server.as_phone(&owner, DELETE, &path, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        server.as_phone(&member, DELETE, &path, Some(closing(&member, &channel))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // The owner's signed word is what deletes it: without that, nothing happens.
+    assert_eq!(server.as_phone(&owner, DELETE, &path, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(server.rows("channels").await, 1);
+    assert_eq!(server.as_phone(&owner, DELETE, &path, Some(closing(&owner, &channel))).await.0, StatusCode::NO_CONTENT);
     for table in ["channels", "members", "tokens"] {
         assert_eq!(server.rows(table).await, 0, "{table}");
     }
@@ -422,21 +417,6 @@ async fn deleting_a_channel_leaves_only_the_owners_signed_word_that_it_is_gone()
 }
 
 #[tokio::test]
-async fn an_owner_from_before_signed_deletions_can_still_delete_and_nothing_is_kept() {
-    let server = Server::new().await;
-    let (owner, member, out) = (server.phone().await, server.phone().await, server.phone().await);
-    let channel = server.channel_with(&owner, 3600, &[(&member, "Member"), (&out, "Out")]).await;
-    let both = roster(&channel, 3, &[(&owner, "Owner"), (&member, "Member")]);
-    assert_eq!(server.put_roster(&owner, &channel, &both).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(server.rows("removals").await, 1);
-
-    // Versions up to 0.1.1 send nothing with the request.
-    let path = format!("/v1/channels/{channel}");
-    assert_eq!(server.as_phone(&owner, DELETE, &path, None).await.0, StatusCode::NO_CONTENT);
-    assert_eq!((server.rows("channels").await, server.rows("removals").await), (0, 0));
-}
-
-#[tokio::test]
 async fn an_owner_that_deletes_itself_leaves_its_signed_word_for_its_channels_members() {
     let server = Server::new().await;
     let (owner, member) = (server.phone().await, server.phone().await);
@@ -448,7 +428,10 @@ async fn an_owner_that_deletes_itself_leaves_its_signed_word_for_its_channels_me
         signer.device.seal(&Closed { v: 1, channel: channel.to_owned(), issued: 1_800_000_000 })
     };
     // Not kept: one for a channel it does not own, and one somebody else signed.
-    let body = json!({ "closed": [closed(&owner, &signed_for), closed(&owner, &theirs), closed(&member, &unsigned)] });
+    let body = json!({
+        "leaves": [],
+        "closed": [closed(&owner, &signed_for), closed(&owner, &theirs), closed(&member, &unsigned)],
+    });
     assert_eq!(server.as_phone(&owner, DELETE, "/v1/devices/me", Some(body)).await.0, StatusCode::NO_CONTENT);
     assert_eq!(server.rows("channels").await, 1, "its channels went with it");
 

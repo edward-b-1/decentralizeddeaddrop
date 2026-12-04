@@ -138,7 +138,7 @@ covers `<context>\n<record>` where the context is `deaddrop/channel/v1` or
 | POST | `/v1/sessions/challenge` | anyone | `device_id` → `challenge` |
 | POST | `/v1/sessions` | anyone | `device_id`, `challenge`, `signature` over `deaddrop/session/v1\n<server_id>\n<challenge>` → session `token` (one hour) |
 | GET | `/v1/devices/me` | device | Who am I, and what am I here: `device_id`, `operator`, `admin`, `may_create` |
-| DELETE | `/v1/devices/me` | device | Delete this device, its memberships and the channels it owns. Optional `leaves`: a signed leave for each channel it is in, kept for those channels' owners. Optional `closed`: a signed closed record for each channel it owns, kept for those channels' members |
+| DELETE | `/v1/devices/me` | device | Delete this device, its memberships and the channels it owns. `leaves`: a signed leave for each channel it is in, kept for those channels' owners. `closed`: a signed closed record for each channel it owns, kept for those channels' members. Both lists must be there, and either may be empty |
 
 A device ID is base32 of the first ten bytes of SHA-256 of the signing key. `agreement_sig`
 is the signing key's signature over `deaddrop/agreement-key/v1\n<base64 agreement key>`.
@@ -176,14 +176,14 @@ caller appears to come from the proxy, and the limit becomes one shared limit.
 | POST | `/v1/channels` | staff, or anyone if `anyone_creates` | Create: signed `channel` record and a signed `roster` naming only the owner |
 | GET | `/v1/channels/{channel}` | device | Signed record, owner's key, roster version |
 | PUT | `/v1/channels/{channel}` | owner | New signed record (higher version): name, maximum message age, `admins`. Optional `roster`: a new signed roster put in force in the same step |
-| DELETE | `/v1/channels/{channel}` | owner | Delete the channel and its queue. `closed`: the owner's signed closed record (optional, for versions up to 0.1.1) |
+| DELETE | `/v1/channels/{channel}` | owner | Delete the channel and its queue. `closed`: the owner's signed closed record, without which nothing is deleted |
 | POST | `/v1/channels/{channel}/invites` | owner, admin | `uses`, `ttl` → `token` |
 | POST | `/v1/channels/{channel}/join-requests` | device | Ask to join: `token`, `name`, `stamp` |
 | GET | `/v1/channels/{channel}/join-requests` | owner, admin | Who is asking with an invite the caller made, with their stamps and keys |
 | DELETE | `/v1/channels/{channel}/join-requests/{device}` | owner, admin | Decline (an admin: a request made with their own invite) |
 | PUT | `/v1/channels/{channel}/roster` | owner, admin | New signed roster (higher version), signed by the caller and saying so (`by`) |
 | GET | `/v1/channels/{channel}/members` | member | Signed channel record and the owner's key, signed roster and the key it was signed with (`roster_key`), who has left since (`left`), what the leavers signed (`leaves`), every member's keys |
-| DELETE | `/v1/channels/{channel}/members/me` | member | Leave. `leave`: the member's signed leave (optional, for versions up to 0.1.1) |
+| DELETE | `/v1/channels/{channel}/members/me` | member | Leave. `leave`: the member's signed leave, without which nobody has left |
 | DELETE | `/v1/channels/{channel}/removal` | device | I have seen the proof that I am out of this channel; stop keeping it |
 
 A `stamp` is made by the asker's phone with a secret from the invite that this server

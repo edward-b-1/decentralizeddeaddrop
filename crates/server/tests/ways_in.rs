@@ -361,7 +361,12 @@ async fn deleting_my_device_deletes_what_it_owned() {
     server.send(&member, &channel, "to the owner").await;
     assert_eq!(server.rows("messages").await, 1);
 
-    assert_eq!(server.as_phone(&owner, DELETE, "/v1/devices/me", None).await.0, StatusCode::NO_CONTENT);
+    // A device has to say what it signs on its way out, even when that is nothing.
+    assert_eq!(server.as_phone(&owner, DELETE, "/v1/devices/me", None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        server.as_phone(&owner, DELETE, "/v1/devices/me", Some(nothing_signed())).await.0,
+        StatusCode::NO_CONTENT
+    );
     for table in ["channels", "members", "messages", "pending"] {
         assert_eq!(server.rows(table).await, 0, "{table}");
     }

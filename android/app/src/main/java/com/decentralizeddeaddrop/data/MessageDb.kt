@@ -3,7 +3,6 @@ package com.decentralizeddeaddrop.data
 import android.content.ContentValues
 import com.decentralizeddeaddrop.keys.Vault
 import net.zetetic.database.sqlcipher.SQLiteDatabase
-import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
 
@@ -45,7 +44,8 @@ class MessageDb(directory: File, vault: Vault) {
         // password (the key is already random).
         val password = "x'" + key.joinToString("") { "%02x".format(it) } + "'"
         db = runCatching { open(file, password) }.getOrElse {
-            // A damaged file, or one sealed with a lost key. Its contents are gone either way.
+            // A damaged file, one sealed with a lost key, or one laid out by another
+            // version of the app. Its contents are gone either way.
             wipe(file)
             open(file, password)
         }
@@ -76,31 +76,7 @@ class MessageDb(directory: File, vault: Vault) {
             } else {
                 // Proves the key fits: a wrong key fails here, not on the pragmas above.
                 opened.rawQuery("SELECT count(*) FROM messages", null).use { it.moveToFirst() }
-            }
-            if (opened.version == 1) {
-                // Version 0.1.1 did not keep the engine's ID for a message.
-                opened.beginTransaction()
-                try {
-                    opened.execSQL("ALTER TABLE messages ADD COLUMN received TEXT")
-                    opened.execSQL(RECEIVED_INDEX)
-                    opened.version = 2
-                    opened.setTransactionSuccessful()
-                } finally {
-                    opened.endTransaction()
-                }
-            }
-            if (opened.version == 2) {
-                // Up to here a message written on this phone was taken to have been sent.
-                opened.beginTransaction()
-                try {
-                    opened.execSQL("ALTER TABLE messages ADD COLUMN sending TEXT")
-                    opened.execSQL("ALTER TABLE messages ADD COLUMN problem TEXT")
-                    opened.execSQL(SENDING_INDEX)
-                    opened.version = VERSION
-                    opened.setTransactionSuccessful()
-                } finally {
-                    opened.endTransaction()
-                }
+                check(opened.version == VERSION) { "a message database laid out by another version of the app" }
             }
         } catch (failure: Throwable) {
             opened.close()
@@ -240,43 +216,6 @@ class MessageDb(directory: File, vault: Vault) {
         db.execSQL("DELETE FROM unread WHERE slot = ?", arrayOf<Any>(slot))
     }
 
-    /**
-     * Takes in a server's history as versions up to 0.1.0 kept it: one file holding
-     * every channel. All of it goes in, or none of it.
-     */
-    @Synchronized
-    fun takeOld(slot: Int, channels: JSONObject) {
-        db.beginTransaction()
-        try {
-            for (channel in channels.keys()) {
-                val saved = channels.getJSONObject(channel)
-                val list = saved.getJSONArray("messages")
-                for (index in 0 until list.length()) {
-                    val message = list.getJSONObject(index)
-                    db.insertOrThrow(
-                        "messages",
-                        null,
-                        row(
-                            slot,
-                            channel,
-                            MessageUi(
-                                mine = message.getBoolean("mine"),
-                                name = message.getString("name"),
-                                text = message.getString("text"),
-                                sent = message.getLong("sent"),
-                                unreadable = message.optBoolean("unreadable"),
-                            ),
-                        ),
-                    )
-                }
-                db.execSQL("INSERT OR REPLACE INTO unread (slot, channel, count) VALUES (?, ?, ?)", arrayOf<Any>(slot, channel, saved.optInt("unread")))
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-    }
-
     private fun row(slot: Int, channel: String, message: MessageUi) = ContentValues().apply {
         put("slot", slot)
         put("channel", channel)
@@ -293,7 +232,7 @@ class MessageDb(directory: File, vault: Vault) {
         const val KEY_BYTES = 32
         const val VERSION = 3
 
-        // Rows written on this phone, and rows from before version 2, have no such ID.
+        // Rows written on this phone have no such ID.
         const val RECEIVED_INDEX = "CREATE UNIQUE INDEX messages_received ON messages (slot, received) WHERE received IS NOT NULL"
 
         // Only the few rows still waiting to be sent are in this one.
