@@ -362,6 +362,37 @@ fn a_member_who_missed_a_hand_over_can_ask_for_it_again() {
 }
 
 #[test]
+fn a_fallback_prekey_opens_sessions_until_it_has_been_replaced_twice() {
+    let mut all = group(&["anna", "ben", "cara", "dan"]);
+    let first = all[0].new_prekeys(0, true).fallback.unwrap();
+    assert_eq!(all[0].new_prekeys(0, false).fallback, None, "it is handed over for upload once");
+
+    // Three members start a session with the same fallback prekey, as they would if
+    // Anna's one-time prekeys had run out, and each seals something for her with it.
+    let mut sealed = Vec::new();
+    for member in &mut all[1..] {
+        member.start_session("anna", &first).unwrap();
+        sealed.push(member.ask_again(CHANNEL, "anna").unwrap());
+    }
+
+    // While it is the current one, it opens. Unlike a one-time prekey, it is not used up.
+    assert_eq!(all[0].decrypt(CHANNEL, "ben", &sealed[0]), Ok(Incoming::KeysWanted));
+
+    // Replaced once, it still opens: a session started just before the change is not lost.
+    let second = all[0].new_prekeys(0, true).fallback.unwrap();
+    assert_ne!(first.key, second.key);
+    all[0] = Messenger::from_bytes(&all[0].to_bytes()).unwrap();
+    assert_eq!(all[0].decrypt(CHANNEL, "cara", &sealed[1]), Ok(Incoming::KeysWanted));
+
+    // Replaced twice, its private half is gone. Whatever was sealed to it and has not
+    // arrived by now cannot be opened by anyone, this device included.
+    all[0].new_prekeys(0, true);
+    assert!(all[0].decrypt(CHANNEL, "dan", &sealed[2]).is_err());
+    all[0] = Messenger::from_bytes(&all[0].to_bytes()).unwrap();
+    assert!(all[0].decrypt(CHANNEL, "dan", &sealed[2]).is_err());
+}
+
+#[test]
 fn asking_for_keys_gets_someone_outside_the_channel_nothing() {
     let mut all = group(&["anna", "ben", "cara"]);
     say(&mut all, 0, "to all three");

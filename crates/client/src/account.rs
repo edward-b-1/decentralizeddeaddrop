@@ -22,6 +22,11 @@ use crate::{ClientError, DeviceKeys, key_b64};
 /// Prekeys the server should hold for this device, and when to top them up.
 const PREKEY_TARGET: usize = 50;
 const PREKEY_LOW: u64 = 25;
+/// How old a fallback prekey gets before this device replaces it, at its next sync. The
+/// one it replaces is kept until the replacement after that, so that a session somebody
+/// started with it just before the change still opens, and is then destroyed. On a
+/// device that syncs daily, a fallback prekey's private half lives about two of these.
+const FALLBACK_LIFETIME_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 /// Called with the account's whole state whenever it must be stored before the engine
 /// goes on. The bytes are secret key material: encrypt them before they touch a disk.
@@ -313,6 +318,14 @@ pub struct Account {
     inbox: VecDeque<Kept>,
     /// When each (channel, member) was last asked to hand their keys over again.
     asked_keys: HashMap<(String, String), i64>,
+    /// When the fallback prekey the server holds for this device was made. Zero in
+    /// state saved by versions up to 0.1.2, which never replaced it: it is replaced at
+    /// the next sync.
+    fallback_made: i64,
+    /// A new fallback prekey the server has not yet been seen to take. It is offered
+    /// again until it has, and no other is made meanwhile. Making one destroys the one
+    /// before the last, and the server may still be handing that one out.
+    fallback_waiting: Option<SignedKey>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -340,6 +353,11 @@ struct Saved {
     drafts: Vec<Draft>,
     #[serde(default)]
     failed: Vec<NotSent>,
+    // Absent from state saved by versions up to 0.1.2.
+    #[serde(default)]
+    fallback_made: i64,
+    #[serde(default)]
+    fallback_waiting: Option<SignedKey>,
 }
 
 /// The server's rule for names: some characters, no spaces at the ends, nothing unprintable.
@@ -440,6 +458,8 @@ impl Account {
             failed: Vec::new(),
             inbox: VecDeque::new(),
             asked_keys: HashMap::new(),
+            fallback_made: 0,
+            fallback_waiting: None,
         };
         if reply["status"] == "active" {
             // The server has this device now, so the account is kept even if the rest
@@ -634,6 +654,7 @@ impl Account {
         let prekeys = self.messenger.new_prekeys(PREKEY_TARGET, true);
         self.upload_keys(keys, prekeys)?;
         self.keys_published = true;
+        self.fallback_made = now();
         Ok(())
     }
 
@@ -644,17 +665,36 @@ impl Account {
         Ok(())
     }
 
-    /// Uploads more prekeys when other members have used most of them up.
+    /// Uploads more one-time prekeys when other members have used most of them up, and
+    /// a new fallback prekey when the one the server holds is a week old.
+    ///
+    /// The fallback is what the server hands out when the one-time prekeys are gone, to
+    /// everyone, for as long as it is there. Replacing it on a schedule bounds how long
+    /// any session started with one stays exposed to a later theft of this device's
+    /// keys (docs/PROTOCOL.md section 6).
     fn top_up_prekeys(&mut self, keys: &dyn DeviceKeys, save: Save) -> Result<(), ClientError> {
         let status = self.request(keys, Method::GET, "/v1/keys", None)?;
         let held = status["one_time"].as_u64().unwrap_or(0);
-        if held >= PREKEY_LOW {
+        let low = held < PREKEY_LOW;
+        let fallback_due = status["fallback"] != true || now() - self.fallback_made >= FALLBACK_LIFETIME_SECONDS;
+        if !low && !fallback_due && self.fallback_waiting.is_none() {
             return Ok(());
         }
-        let prekeys = self.messenger.new_prekeys(PREKEY_TARGET - held as usize, status["fallback"] != true);
-        // The new private halves are stored before the public halves are given out.
+        let wanted = if low { PREKEY_TARGET - held as usize } else { 0 };
+        let mut prekeys = self.messenger.new_prekeys(wanted, fallback_due && self.fallback_waiting.is_none());
+        if let Some(made) = prekeys.fallback.take() {
+            self.fallback_waiting = Some(made);
+        }
+        prekeys.fallback = self.fallback_waiting.clone();
+        // The new private halves are stored before the public halves are given out,
+        // along with the fallback that is on its way.
         save(&self.to_bytes());
-        self.upload_keys(keys, prekeys)
+        self.upload_keys(keys, prekeys)?;
+        if self.fallback_waiting.take().is_some() {
+            self.fallback_made = now();
+            save(&self.to_bytes());
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------ running a server
@@ -1896,6 +1936,8 @@ impl Account {
             failed: self.failed.clone(),
             outbox: self.outbox.iter().cloned().collect(),
             inbox: self.inbox.iter().cloned().collect(),
+            fallback_made: self.fallback_made,
+            fallback_waiting: self.fallback_waiting.clone(),
         };
         serde_json::to_vec(&saved).expect("plain data")
     }
@@ -1926,6 +1968,8 @@ impl Account {
             outbox: saved.outbox.into_iter().collect(),
             inbox: saved.inbox.into_iter().collect(),
             asked_keys: HashMap::new(),
+            fallback_made: saved.fallback_made,
+            fallback_waiting: saved.fallback_waiting,
         })
     }
 }

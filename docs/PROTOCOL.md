@@ -368,6 +368,28 @@ Limits to know about:
   ever handed anything.
 - **Messages from one sender must be opened in the order sent** (the queue delivers them
   in order). One that turns up after a later one has been opened cannot be opened.
+- **A session started with the fallback prekey** has no single-use key in it. Every such
+  session with a device rests on the same fallback, so someone who later takes that
+  device's keys, while the fallback's private half is still on it, could open the first
+  messages of those sessions (which carry sending ratchets) if they had kept them. Two
+  things keep this small (added 4 December 2026):
+  - *One member cannot use up another's one-time prekeys.* The server hands any one
+    device at most five of another device's one-time prekeys in a day. After that it
+    hands that device the fallback, so it can still start a session, and leaves the
+    stock for everyone else. An honest device needs one to start a session and one each
+    time it asks for a hand-over again, so it is seldom past five. The count is held
+    in the server's memory only, is forgotten after a day, and is never logged. A phone
+    uploads more one-time prekeys whenever it finds fewer than half its stock left.
+  - *The fallback is replaced when it is a week old.* At the first sync after that, the
+    phone makes a new one and uploads it in place of the old. It keeps the old one's
+    private half until the replacement after that, so that a session someone started
+    just before the change still opens, and then destroys it. So on a phone that is in
+    use a fallback's private half exists for about two weeks, where it used to exist
+    for as long as the phone did. A phone that is switched off replaces nothing until
+    it is next on.
+
+  A server that withholds one-time prekeys can still make every session start from the
+  fallback. The weekly replacement bounds that too; nothing a phone can do prevents it.
 - **Lost phone, lost history,** as before. And a device's own sent messages are kept by
   the app; they cannot be re-opened from the wire.
 

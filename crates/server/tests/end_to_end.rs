@@ -17,6 +17,137 @@ struct Client {
 }
 
 /// Why a client refused to go on.
+#[tokio::test]
+async fn one_member_cannot_use_up_another_members_one_time_prekeys() {
+    use deaddropd::state::Claims;
+
+    let server = Server::new().await;
+    let owner = Client::new(&server).await;
+    let mut target = Client::new(&server).await;
+    let mut greedy = server.phone().await;
+    let channel = server.channel(&owner.phone, 3600).await;
+    server.ask_to_join(&owner.phone, &channel, &target.phone, "Target").await;
+    server.ask_to_join(&owner.phone, &channel, &greedy, "Greedy").await;
+    let members = [(&owner.phone, "Owner"), (&target.phone, "Target"), (&greedy, "Greedy")];
+    assert_eq!(
+        server.put_roster(&owner.phone, &channel, &roster(&channel, 2, &members)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    // The target holds a stock well above what one member may take: 25 one-time prekeys.
+    let more = target.messenger.new_prekeys(20, false);
+    let body = json!({
+        "keys": target.phone.device.seal(&target.messenger.keys(server.state.clock.now())),
+        "one_time": more.one_time,
+    });
+    let (_, stock) = server.as_phone(&target.phone, PUT, "/v1/keys", Some(body)).await;
+    assert_eq!(stock, json!({ "published": true, "one_time": 25, "fallback": true }));
+    let left = || async { server.as_phone(&target.phone, GET, "/v1/keys", None).await.1["one_time"].clone() };
+
+    let path = format!("/v1/channels/{channel}/keys/claim");
+    let claim = || json!({ "devices": [target.phone.id] });
+
+    // Naming the target twice in one request takes nothing.
+    let twice = json!({ "devices": [target.phone.id, target.phone.id] });
+    assert_eq!(server.as_phone(&greedy, POST, &path, Some(twice)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(left().await, json!(25));
+
+    // One member asks again and again. It is handed a day's share of one-time prekeys,
+    // each a different one, and after that only ever the fallback.
+    let mut one_time = Vec::new();
+    let mut fallbacks = Vec::new();
+    for n in 0..Claims::LIMIT + 20 {
+        let (status, reply) = server.as_phone(&greedy, POST, &path, Some(claim())).await;
+        assert_eq!(status, StatusCode::OK);
+        let claimed = &reply["claimed"][0];
+        assert_eq!(claimed["fallback"], json!(n >= Claims::LIMIT), "claim {n}");
+        assert!(claimed["keys"]["record"].is_string(), "the messaging keys come every time");
+        let key = claimed["prekey"]["key"].clone();
+        assert!(key.is_string());
+        if n < Claims::LIMIT {
+            assert!(!one_time.contains(&key));
+            one_time.push(key);
+        } else {
+            fallbacks.push(key);
+        }
+    }
+    fallbacks.dedup();
+    assert_eq!(fallbacks.len(), 1, "the one fallback prekey, every time");
+    assert_eq!(left().await, json!(25 - Claims::LIMIT), "the rest of the stock is untouched");
+
+    // Everyone else still gets a one-time prekey, and the greedy member's share of
+    // some other member's stock is its own count.
+    let (_, reply) = server.as_phone(&owner.phone, POST, &path, Some(claim())).await;
+    assert_eq!(reply["claimed"][0]["fallback"], json!(false));
+    let (_, reply) = server.as_phone(&greedy, POST, &path, Some(json!({ "devices": [owner.phone.id] }))).await;
+    assert_eq!(reply["claimed"][0]["fallback"], json!(false));
+    assert_eq!(left().await, json!(24 - Claims::LIMIT));
+
+    // A refused request counts for nothing: the owner asks for a device that is not in
+    // the channel, as often as it likes, and still has its share afterwards.
+    let outsider = server.phone().await;
+    for _ in 0..Claims::LIMIT * 2 {
+        let both = json!({ "devices": [target.phone.id, outsider.id] });
+        assert_eq!(server.as_phone(&owner.phone, POST, &path, Some(both)).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(left().await, json!(24 - Claims::LIMIT), "and a refused request takes no prekey");
+    let (_, reply) = server.as_phone(&owner.phone, POST, &path, Some(claim())).await;
+    assert_eq!(reply["claimed"][0]["fallback"], json!(false));
+
+    // A day later the count has run out, and the server has forgotten who took what.
+    server.state.clock.advance(Claims::WINDOW - 60);
+    greedy.token = sign_in(&server.router, &server.state, &greedy.device).await.unwrap();
+    let (_, reply) = server.as_phone(&greedy, POST, &path, Some(claim())).await;
+    assert_eq!(reply["claimed"][0]["fallback"], json!(true), "not before the day is over");
+    server.state.clock.advance(60);
+    deaddropd::sweep(&server.state).await.unwrap();
+    assert_eq!(server.state.claims.lock().unwrap().remembered(), 0);
+    greedy.token = sign_in(&server.router, &server.state, &greedy.device).await.unwrap();
+    let (_, reply) = server.as_phone(&greedy, POST, &path, Some(claim())).await;
+    assert_eq!(reply["claimed"][0]["fallback"], json!(false));
+}
+
+#[tokio::test]
+async fn a_member_past_its_share_is_handed_nothing_when_there_is_no_fallback() {
+    use deaddropd::state::Claims;
+
+    let server = Server::new().await;
+    let owner = Client::new(&server).await;
+    let target = Client::new(&server).await;
+    let channel = server.channel(&owner.phone, 3600).await;
+    server.ask_to_join(&owner.phone, &channel, &target.phone, "Target").await;
+    let members = [(&owner.phone, "Owner"), (&target.phone, "Target")];
+    assert_eq!(
+        server.put_roster(&owner.phone, &channel, &roster(&channel, 2, &members)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    // A device that published no fallback prekey (the app always does), with a stock.
+    let (id, state) = (target.phone.id.clone(), server.state.clone());
+    state
+        .store
+        .run(move |db| {
+            db.execute("DELETE FROM prekeys WHERE device = ?1 AND fallback = 1", [&id])?;
+            for n in 0..10 {
+                db.execute(
+                    "INSERT INTO prekeys (device, key, signature, fallback) VALUES (?1, ?2, 'sig', 0)",
+                    rusqlite::params![id, format!("extra-{n}")],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let path = format!("/v1/channels/{channel}/keys/claim");
+    for n in 0..Claims::LIMIT + 3 {
+        let claim = json!({ "devices": [target.phone.id] });
+        let (status, reply) = server.as_phone(&owner.phone, POST, &path, Some(claim)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["claimed"][0]["prekey"].is_null(), n >= Claims::LIMIT, "claim {n}");
+    }
+    let (_, left) = server.as_phone(&target.phone, GET, "/v1/keys", None).await;
+    assert_eq!(left["one_time"], json!(15 - Claims::LIMIT));
+}
+
 #[derive(Debug, PartialEq)]
 enum Refused {
     /// The channel's owner is not who the invite said.

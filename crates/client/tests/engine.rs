@@ -69,6 +69,25 @@ impl TestServer {
         Link { server: self.address.clone(), server_token: Some(token), channel: None }
     }
 
+    /// The prekeys the server holds for a device: how many one-time ones, and the
+    /// fallback.
+    fn prekeys(&self, device: &str) -> (i64, Option<String>) {
+        let device = device.to_owned();
+        let work = self.state.store.run(move |db| {
+            let one_time =
+                db.query_row("SELECT count(*) FROM prekeys WHERE device = ?1 AND fallback = 0", [&device], |row| {
+                    row.get(0)
+                })?;
+            let fallback = db.query_row(
+                "SELECT (SELECT key FROM prekeys WHERE device = ?1 AND fallback = 1)",
+                [&device],
+                |row| row.get(0),
+            )?;
+            Ok((one_time, fallback))
+        });
+        self.runtime.block_on(work).unwrap()
+    }
+
     /// How many rows a table on the server holds.
     fn rows(&self, table: &'static str) -> i64 {
         let work = self
@@ -172,6 +191,16 @@ impl Person {
                 _ => None,
             })
             .collect()
+    }
+
+    /// As if `seconds` had gone by since this device's fallback prekey was made, with
+    /// the app closed and opened again.
+    fn age_fallback(&mut self, seconds: i64) {
+        let mut stored: serde_json::Value = serde_json::from_slice(&self.stored).unwrap();
+        let made = stored["fallback_made"].as_i64().unwrap();
+        stored["fallback_made"] = (made - seconds).into();
+        self.stored = serde_json::to_vec(&stored).unwrap();
+        self.restart();
     }
 
     /// As if the app had been closed and opened again: everything comes from storage.
@@ -614,6 +643,144 @@ fn keys_that_expired_from_the_queue_are_asked_for_again() {
     assert_eq!(Person::texts(&ben.sync()), ["Anna: three"]);
     assert_eq!(ben.send(&id, "got that one"), Ok(true));
     assert_eq!(Person::texts(&anna.sync()), ["Ben: got that one"]);
+}
+
+const DAY: i64 = 24 * 60 * 60;
+
+#[test]
+fn a_fallback_prekey_is_replaced_when_it_is_a_week_old() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    channel(&mut anna, "Anna", &mut [(&mut ben, "Ben")]);
+    let device = ben.account.device().to_owned();
+    let (stock, first) = server.prekeys(&device);
+    assert!(first.is_some());
+
+    // Six days old, it stays. Nothing is uploaded at all.
+    ben.age_fallback(6 * DAY);
+    ben.sync();
+    assert_eq!(server.prekeys(&device), (stock, first.clone()));
+
+    // A week old, it is replaced, and the one-time prekeys are left as they were.
+    ben.age_fallback(DAY);
+    ben.sync();
+    let (_, second) = server.prekeys(&device);
+    assert_eq!(server.prekeys(&device).0, stock);
+    assert!(second.is_some() && second != first);
+    // The new one is a day old, then six: it stays.
+    ben.sync();
+    ben.age_fallback(6 * DAY);
+    ben.sync();
+    assert_eq!(server.prekeys(&device), (stock, second.clone()));
+
+    // State saved by version 0.1.2 has no date for the fallback, which that version
+    // never replaced. It is replaced at the first sync.
+    let mut old: serde_json::Value = serde_json::from_slice(&ben.stored).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    assert!(fields.remove("fallback_made").is_some() && fields.remove("fallback_waiting").is_some());
+    ben.stored = serde_json::to_vec(&old).unwrap();
+    ben.restart();
+    ben.sync();
+    let (_, third) = server.prekeys(&device);
+    assert!(third.is_some() && third != second && third != first);
+
+    // A server that has lost the fallback is given a new one, whatever its age.
+    server.tamper(format!("DELETE FROM prekeys WHERE device = '{device}' AND fallback = 1"));
+    ben.sync();
+    let (_, fourth) = server.prekeys(&device);
+    assert!(fourth.is_some() && fourth != third);
+}
+
+#[test]
+fn a_new_fallback_prekey_the_server_was_not_seen_to_take_is_offered_again_not_remade() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    channel(&mut anna, "Anna", &mut [(&mut ben, "Ben")]);
+    let device = ben.account.device().to_owned();
+    let (_, first) = server.prekeys(&device);
+
+    // Ben's fallback is due. His app stores the new one, sends it, and is closed before
+    // it hears that the server has it: it restarts from what it stored before sending.
+    ben.age_fallback(8 * DAY);
+    let mut saves: Vec<Vec<u8>> = Vec::new();
+    ben.account.sync(&ben.keys, &mut |bytes| saves.push(bytes.to_vec())).unwrap();
+    let (_, second) = server.prekeys(&device);
+    assert!(second != first);
+    let before_sending = saves
+        .iter()
+        .find(|bytes| !serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["fallback_waiting"].is_null())
+        .expect("the new fallback is stored before it is sent");
+    ben.stored = before_sending.clone();
+    ben.restart();
+
+    // It offers the same one again. Making another would destroy the private half of
+    // `first`, which someone may have been handed a moment ago.
+    ben.sync();
+    assert_eq!(server.prekeys(&device).1, second);
+    let stored: serde_json::Value = serde_json::from_slice(&ben.stored).unwrap();
+    assert!(stored["fallback_waiting"].is_null(), "and now it knows the server has it");
+    ben.sync();
+    assert_eq!(server.prekeys(&device).1, second);
+}
+
+#[test]
+fn a_session_started_with_a_fallback_prekey_just_before_it_is_replaced_still_opens() {
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let id = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben")]);
+    let device = ben.account.device().to_owned();
+
+    // Ben's one-time prekeys have run out, so Anna is handed his fallback. Her message
+    // is sealed, and then the server cannot take it just now.
+    server.tamper(format!("DELETE FROM prekeys WHERE device = '{device}' AND fallback = 0"));
+    let (_, first) = server.prekeys(&device);
+    server.tamper("ALTER TABLE messages RENAME TO mislaid".into());
+    assert_eq!(anna.send(&id, "sealed to the old one"), Ok(false));
+    server.tamper("ALTER TABLE mislaid RENAME TO messages".into());
+
+    // Meanwhile Ben's fallback comes due, and he replaces it.
+    ben.age_fallback(8 * DAY);
+    assert!(ben.sync().is_empty());
+    let (stock, second) = server.prekeys(&device);
+    assert!(stock > 0 && second != first);
+
+    // Anna's message goes, and Ben can still open it.
+    anna.sync();
+    assert_eq!(Person::texts(&ben.sync()), ["Anna: sealed to the old one"]);
+}
+
+#[test]
+fn a_member_who_has_had_their_share_of_someones_prekeys_can_still_write_to_them() {
+    use deaddropd::state::Claims;
+
+    let server = TestServer::start();
+    let mut anna = Person::operator(&server);
+    let mut ben = Person::invited_by(&mut anna);
+    let mut cara = Person::invited_by(&mut anna);
+    let id = channel(&mut anna, "Anna", &mut [(&mut ben, "Ben"), (&mut cara, "Cara")]);
+    let (anna_id, ben_id) = (anna.account.device().to_owned(), ben.account.device().to_owned());
+    let (annas, bens) = (server.prekeys(&anna_id).0, server.prekeys(&ben_id).0);
+
+    // Cara's device has been handed its day's share of Ben's one-time prekeys (the
+    // server's own tests have a member asking over and over).
+    {
+        let mut claims = server.state.claims.lock().unwrap();
+        for _ in 0..Claims::LIMIT {
+            claims.record(cara.account.device(), &ben_id, server.state.clock.now());
+        }
+    }
+
+    // Her first message needs a session with each of the others. For Anna she is handed
+    // a one-time prekey, for Ben his fallback, and his stock is left alone.
+    assert_eq!(cara.send(&id, "hello"), Ok(true));
+    assert_eq!((server.prekeys(&anna_id).0, server.prekeys(&ben_id).0), (annas - 1, bens));
+    assert_eq!(Person::texts(&anna.sync()), ["Cara: hello"]);
+    assert_eq!(Person::texts(&ben.sync()), ["Cara: hello"]);
+    assert_eq!(ben.send(&id, "hello Cara"), Ok(true));
+    assert_eq!(Person::texts(&cara.sync()), ["Ben: hello Cara"]);
 }
 
 #[test]

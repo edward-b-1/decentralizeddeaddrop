@@ -122,8 +122,13 @@ pub struct Claim {
 /// messaging keys and one prekey to start a private session with.
 ///
 /// A one-time prekey is handed out once and deleted. When a device has none left, its
-/// fallback prekey is handed out instead (and kept). Only members of the same channel
-/// can claim, which limits who can use a device's prekeys up.
+/// fallback prekey is handed out instead (and kept).
+///
+/// Only members of the same channel can claim, and a member is handed at most
+/// [`crate::state::Claims::LIMIT`] of any one device's one-time prekeys a day. After that it is given
+/// that device's fallback prekey, so it can still start a session, and the stock is left
+/// for everyone else. Otherwise one member could use another's one-time prekeys up, and
+/// every session started with them afterwards would rest on the one fallback.
 pub async fn claim(
     State(state): State<AppState>,
     auth: Auth,
@@ -133,6 +138,7 @@ pub async fn claim(
     if body.devices.len() > 1000 {
         return Err(ApiError::bad("at most 1000 devices at a time"));
     }
+    let (claims, now) = (state.claims.clone(), state.clock.now());
     state
         .store
         .run(move |db| {
@@ -140,27 +146,37 @@ pub async fn claim(
                 return Err(ApiError::not_found());
             }
             let tx = db.transaction()?;
+            let mut claims = claims.lock().unwrap();
             let mut claimed = Vec::new();
-            for device in &body.devices {
+            // Whose one-time prekeys this request takes, noted once it has gone through.
+            let mut taken: Vec<&String> = Vec::new();
+            for (place, device) in body.devices.iter().enumerate() {
                 if *device == auth.device || !store::is_member(&tx, &channel, device)? {
                     return Err(ApiError::bad("every device must be another member of the channel"));
+                }
+                // One prekey for each device: naming one twice would take two.
+                if body.devices[..place].contains(device) {
+                    return Err(ApiError::bad("each device once"));
                 }
                 let keys: Option<(String, String)> = tx
                     .query_row("SELECT record, signature FROM messaging_keys WHERE device = ?1", [device], |row| {
                         Ok((row.get(0)?, row.get(1)?))
                     })
                     .optional()?;
-                // One-time prekeys first, oldest first; the fallback only when they are gone.
+                // One-time prekeys first, oldest first; the fallback only when they are
+                // gone, or when this caller has had its share of them.
+                let spent = claims.spent(&auth.device, device, now);
                 let prekey: Option<(i64, String, String, bool)> = tx
                     .query_row(
-                        "SELECT id, key, signature, fallback FROM prekeys WHERE device = ?1
+                        "SELECT id, key, signature, fallback FROM prekeys WHERE device = ?1 AND fallback >= ?2
                          ORDER BY fallback, id LIMIT 1",
-                        [device],
+                        params![device, spent],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()?;
                 if let Some((id, _, _, false)) = &prekey {
                     tx.execute("DELETE FROM prekeys WHERE id = ?1", [id])?;
+                    taken.push(device);
                 }
                 claimed.push(json!({
                     "device_id": device,
@@ -170,6 +186,9 @@ pub async fn claim(
                 }));
             }
             tx.commit()?;
+            for owner in taken {
+                claims.record(&auth.device, owner, now);
+            }
             Ok(Json(json!({ "claimed": claimed })))
         })
         .await

@@ -103,6 +103,53 @@ impl Failures {
     }
 }
 
+/// One-time prekeys one device has been handed of another's, counted so that a member of
+/// a channel cannot use another member's stock up (docs/PROTOCOL.md section 6).
+///
+/// Held in memory only, and forgotten a day after each prekey was handed out. Nothing
+/// of it is logged or stored.
+#[derive(Default)]
+pub struct Claims {
+    by_pair: HashMap<(String, String), VecDeque<i64>>,
+}
+
+impl Claims {
+    /// One-time prekeys of one device that another is handed within the window. A
+    /// device needs one to start a private session and one each time it has to ask for
+    /// a member's keys again, so an honest device stays far below this.
+    pub const LIMIT: usize = 5;
+    pub const WINDOW: i64 = 24 * 60 * 60;
+
+    /// Whether `claimer` has had as many of `owner`'s one-time prekeys as it may for now.
+    pub fn spent(&mut self, claimer: &str, owner: &str, now: i64) -> bool {
+        let pair = (claimer.to_owned(), owner.to_owned());
+        let Some(times) = self.by_pair.get_mut(&pair) else { return false };
+        while times.front().is_some_and(|&time| time <= now - Self::WINDOW) {
+            times.pop_front();
+        }
+        if times.is_empty() {
+            self.by_pair.remove(&pair);
+            return false;
+        }
+        times.len() >= Self::LIMIT
+    }
+
+    /// Notes that `claimer` was handed one of `owner`'s one-time prekeys.
+    pub fn record(&mut self, claimer: &str, owner: &str, now: i64) {
+        self.by_pair.entry((claimer.to_owned(), owner.to_owned())).or_default().push_back(now);
+    }
+
+    /// Drops every pair whose prekeys were all handed out longer ago than the window.
+    pub fn forget_old(&mut self, now: i64) {
+        self.by_pair.retain(|_, times| times.back().is_some_and(|&time| time > now - Self::WINDOW));
+    }
+
+    /// How many pairs are remembered right now.
+    pub fn remembered(&self) -> usize {
+        self.by_pair.len()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
@@ -110,6 +157,7 @@ pub struct AppState {
     /// A random name this server gave itself; devices sign it into every sign-in.
     pub server_id: Arc<str>,
     pub failures: Arc<Mutex<Failures>>,
+    pub claims: Arc<Mutex<Claims>>,
     /// Where the lines that carry the caller's address are logged: wrong server
     /// passwords, and requests for paths this server has never had.
     pub failure_log: FailureLog,
@@ -141,6 +189,7 @@ impl AppState {
             clock: Clock::default(),
             server_id: server_id.into(),
             failures: Arc::default(),
+            claims: Arc::default(),
             failure_log: FailureLog::default(),
             wake,
         };

@@ -102,6 +102,7 @@ pub async fn serve(
 pub async fn sweep(state: &AppState) -> error::ApiResult<usize> {
     let now = state.clock.now();
     state.failures.lock().unwrap().forget_old(now);
+    state.claims.lock().unwrap().forget_old(now);
     state.store.run(move |db| Ok(queue::sweep(db, now)?)).await
 }
 

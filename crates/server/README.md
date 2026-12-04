@@ -230,13 +230,22 @@ deletes them if the owner sent none.
 |---|---|---|---|
 | PUT | `/v1/keys` | device | Publish signed messaging `keys`; add `one_time` prekeys (up to 50 a time, 100 kept) and a `fallback` |
 | GET | `/v1/keys` | device | How many of my prekeys are left |
-| POST | `/v1/channels/{channel}/keys/claim` | member | `devices` → each one's signed messaging keys and one prekey |
+| POST | `/v1/channels/{channel}/keys/claim` | member | `devices` (each once) → each one's signed messaging keys and one prekey |
 
 Messaging keys are a signed record (context `deaddrop/messaging-keys/v1`) signed by the
 device's own signing key. A prekey is `{"key", "signature"}`, signed with the Ed25519 key
 in that record over `deaddrop/prekey/v1\n<device>\n<key>`. A one-time prekey is handed
 out once and deleted; when none are left the fallback is handed out instead. `GET
 /v1/channels/{channel}/members` also returns each member's `messaging_keys`.
+
+**One member cannot use up another's one-time prekeys.** A device is handed at most five
+of any one device's one-time prekeys in 24 hours. After that a claim gives it that
+device's fallback (`"fallback": true` in the answer), or no prekey if the device has
+published no fallback, and takes nothing from the stock. The count is per pair of
+devices, whatever the channel. It is held in memory only, forgotten 24 hours after each
+prekey was handed out, and never logged; a restart clears it. A request that is refused
+counts for nothing. Publishing a new `fallback` replaces the old one, which phones do
+every week (`docs/PROTOCOL.md` section 6).
 
 The server checks that messaging keys are signed by the device publishing them. Phones
 do not rely on that and check the whole chain themselves.
